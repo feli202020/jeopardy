@@ -479,7 +479,23 @@
   .timer-fill { height: 100%; background: var(--gold); border-radius: 99px; transition: width 1s linear; }
   .timer-fill.urgent { background: var(--red); }
 
-  /* ── HINT ── */
+  /* ── FINALE ── */
+  .pf-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; max-width: 460px; margin: 0 auto; text-align: center; }
+  .pf-title { font-family: 'Oswald', sans-serif; font-size: 2.4rem; color: var(--gold); letter-spacing: 4px; text-shadow: 0 0 40px var(--gold-glow); margin-top: 8px; }
+  .pf-cat { font-size: .9rem; text-transform: uppercase; letter-spacing: 2px; color: var(--text-muted); font-weight: 700; }
+  .pf-box { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; gap: 12px; text-align: left; }
+  input[type=text].pf-input { font-family: 'Oswald', sans-serif; font-size: 1.8rem; text-align: center; color: var(--gold); letter-spacing: 1px; }
+  .pf-quick { display: flex; gap: 8px; }
+  .pf-quick .btn { flex: 1; padding: 9px 6px; font-size: .9rem; }
+  .pf-status { font-size: 1.05rem; font-weight: 700; color: var(--text); min-height: 24px; line-height: 1.45; }
+  .pf-status.ok { color: var(--green); }
+  .pf-status.bad { color: var(--red); }
+  .pf-status .muted { color: var(--text-muted); font-weight: 500; font-size: .9rem; }
+  .pf-list { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+  .pf-row { display: flex; align-items: center; gap: 10px; background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius-sm); padding: 10px 14px; text-align: left; }
+  .pf-row.best { border-color: var(--gold); box-shadow: 0 0 18px var(--gold-glow); }
+  .pf-row .n { flex: 1; font-weight: 700; }
+  .pf-row .v { font-family: 'Oswald', sans-serif; font-size: 1.3rem; color: var(--gold); }
 
   /* ── TOAST ── */
   #toast {
@@ -608,6 +624,45 @@
   </div>
 </div>
 
+<!-- FINALE / STECHEN -->
+<div id="pageFinal" class="page">
+  <div class="pf-wrap">
+    <div class="bo-header" style="display:flex">
+      <div class="bo-team"><span class="bo-dot" id="pfDot"></span><span id="pfName">—</span></div>
+      <div class="bo-score" id="pfScore">$0</div>
+    </div>
+    <div class="pf-title" id="pfTitle">🏁 FINALE</div>
+    <div class="pf-cat" id="pfCategory"></div>
+    <div class="q-text" id="pfQuestion" style="font-size:clamp(1.1rem,4.5vw,1.6rem)"></div>
+    <div class="bo-timer" id="pfTimer" style="display:none"></div>
+
+    <div class="pf-box" id="pfWager" style="display:none">
+      <div class="input-label">Euer Einsatz (0 – $<span id="pfMax">0</span>)</div>
+      <input id="pfWagerInput" type="text" inputmode="numeric" autocomplete="off" placeholder="0" class="pf-input">
+      <div class="pf-quick">
+        <button class="btn btn-ghost" onclick="quickWager(0)">0</button>
+        <button class="btn btn-ghost" onclick="quickWager(.5)">Hälfte</button>
+        <button class="btn btn-ghost" onclick="quickWager(1)">Alles</button>
+      </div>
+      <button class="btn btn-primary btn-full" onclick="submitWager()">Einsatz setzen</button>
+    </div>
+
+    <div class="pf-box" id="pfAnswer" style="display:none">
+      <div class="input-label">Eure Antwort</div>
+      <input id="pfAnswerInput" type="text" maxlength="120" autocomplete="off" placeholder="Antwort eintippen…">
+      <button class="btn btn-primary btn-full" onclick="submitFinalAnswer()">Antwort abgeben</button>
+    </div>
+
+    <div class="pf-box" id="pfGuess" style="display:none">
+      <div class="input-label">Eure Schätzung (Zahl)</div>
+      <input id="pfGuessInput" type="text" inputmode="decimal" autocomplete="off" placeholder="z.B. 330" class="pf-input">
+      <button class="btn btn-primary btn-full" onclick="submitGuess()">Schätzung abgeben</button>
+    </div>
+
+    <div class="pf-status" id="pfStatus"></div>
+    <div class="pf-list" id="pfList"></div>
+  </div>
+</div>
 
 <!-- END -->
 <div id="pageEnd" class="page">
@@ -871,7 +926,223 @@ function updateState(s) {
     if (!buzzerOnly) { renderBoard(s); renderMyScore(s); }
     renderQuestion(s);
     showPage('pageQuestion');
+  } else if (s.phase.startsWith('final_') || s.phase === 'tiebreak') {
+    renderFinal(s);
+    showPage('pageFinal');
   }
+}
+
+// ── FINALE ───────────────────────────────────────────────────────────────────
+// Eigene Eingaben (Einsatz/Antwort/Schätzung) schickt der Server nur an uns
+let finalMine = { wager: null, answer: '', guess: null };
+let prevFinalCorrect = null;
+let prevFinalPhase = null;
+socket.on('final:mine', (d) => {
+  finalMine = d || { wager: null, answer: '', guess: null };
+  if (lastState) updateState(lastState);
+});
+
+function myUnitKey(s) {
+  if (s.mode === 'teams') return myTeamId ? 'team:' + myTeamId : null;
+  return 'p:' + myName.toLowerCase();
+}
+
+// Darf ich für meine Einheit tippen? Im Team nur der Kapitän.
+function amActor(s) {
+  if (s.mode !== 'teams') return true;
+  const t = (s.teams || []).find(t => t.id === myTeamId);
+  return !!(t && t.captain === myName);
+}
+
+function fmtNum(n) { return n == null ? '' : Number(n).toLocaleString('de-DE'); }
+
+function quickWager(frac) {
+  const max = parseInt(document.getElementById('pfMax').textContent, 10) || 0;
+  document.getElementById('pfWagerInput').value = Math.floor(max * frac);
+}
+
+function submitWager() {
+  const v = document.getElementById('pfWagerInput').value.trim().replace(/[.\s]/g, '');
+  socket.emit('player:final_wager', { amount: v === '' ? '0' : v }, (res) => {
+    if (res?.error) { toast(res.error); vibrate(200); return; }
+    vibrate(40);
+    toast('Einsatz gesetzt: $' + res.wager);
+  });
+}
+
+function submitFinalAnswer() {
+  const el = document.getElementById('pfAnswerInput');
+  const text = el.value.trim();
+  if (!text) return toast('Bitte Antwort eingeben');
+  socket.emit('player:final_answer', { text }, (res) => {
+    if (res?.error) { toast(res.error); vibrate(200); return; }
+    vibrate(40);
+    el.blur();
+    toast('Antwort abgegeben');
+  });
+}
+
+function submitGuess() {
+  const el = document.getElementById('pfGuessInput');
+  if (!el.value.trim()) return toast('Bitte Zahl eingeben');
+  socket.emit('player:tiebreak_guess', { value: el.value }, (res) => {
+    if (res?.error) { toast(res.error); vibrate(200); return; }
+    vibrate(40);
+    el.blur();
+    toast('Schätzung abgegeben: ' + fmtNum(res.guess));
+  });
+}
+
+['pfWagerInput', 'pfAnswerInput', 'pfGuessInput'].forEach((id, i) => {
+  document.getElementById(id).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') [submitWager, submitFinalAnswer, submitGuess][i]();
+  });
+});
+
+function renderFinal(s) {
+  const mine = myEntry(s);
+  document.getElementById('pfName').textContent = mine ? mine.name : myName;
+  document.getElementById('pfScore').textContent = '$' + (mine ? mine.score : 0);
+  document.getElementById('pfDot').style.background = (mine && mine.color) ? mine.color : 'var(--gold)';
+
+  const key = myUnitKey(s);
+  const actor = amActor(s);
+  const team = s.mode === 'teams' ? (s.teams || []).find(t => t.id === myTeamId) : null;
+  const capName = team ? team.captain : myName;
+  const show = (id, on) => { document.getElementById(id).style.display = on ? '' : 'none'; };
+  const status = document.getElementById('pfStatus');
+  const list = document.getElementById('pfList');
+  const qEl = document.getElementById('pfQuestion');
+  const timerEl = document.getElementById('pfTimer');
+  status.className = 'pf-status';
+  list.innerHTML = '';
+  show('pfWager', false); show('pfAnswer', false); show('pfGuess', false);
+
+  // Beim Phasenwechsel Eingabefelder leeren/vorbefüllen
+  if (prevFinalPhase !== s.phase) {
+    document.getElementById('pfWagerInput').value = finalMine.wager ?? '';
+    document.getElementById('pfAnswerInput').value = finalMine.answer || '';
+    document.getElementById('pfGuessInput').value = finalMine.guess ?? '';
+    if (s.phase === 'final_wager' || s.phase === 'tiebreak') vibrate([80, 50, 80]);
+    prevFinalPhase = s.phase;
+  }
+
+  if (s.timer && s.phase === 'final_question') {
+    timerEl.style.display = 'block';
+    timerEl.textContent = s.timer.remaining > 0 ? '⏱ ' + s.timer.remaining + 's' : '⏱ Zeit abgelaufen';
+    timerEl.className = 'bo-timer' + (s.timer.remaining <= 5 ? ' urgent' : '');
+  } else {
+    timerEl.style.display = 'none';
+  }
+
+  // ── STECHEN ──
+  if (s.phase === 'tiebreak') {
+    const t = s.tiebreak;
+    document.getElementById('pfTitle').textContent = '⚖️ STECHEN';
+    document.getElementById('pfCategory').textContent = 'Gleichstand — Schätzfrage';
+    qEl.textContent = t.question;
+    const inIt = t.units.some(u => u.key === key);
+    if (!inIt) {
+      status.innerHTML = `Stechen zwischen ${t.units.map(u => esc(u.name)).join(' & ')}<br><span class="muted">Ihr schaut zu 🍿</span>`;
+    } else if (!t.numbersRevealed) {
+      if (actor) {
+        show('pfGuess', true);
+        status.innerHTML = finalMine.guess != null
+          ? `✓ Abgegeben: ${fmtNum(finalMine.guess)}<br><span class="muted">Änderbar, bis die Zahlen vorgelesen werden</span>`
+          : 'Schätzt so genau wie möglich!';
+        if (finalMine.guess != null) status.className = 'pf-status ok';
+      } else {
+        status.innerHTML = `👑 ${esc(capName)} gibt eure Schätzung ab` +
+          (finalMine.guess != null ? `<br><span class="muted">Abgegeben: ${fmtNum(finalMine.guess)}</span>` : ' …');
+      }
+    } else {
+      status.textContent = t.answerRevealed ? 'Richtige Zahl: ' + fmtNum(t.answer) : 'Die Zahlen werden vorgelesen…';
+    }
+    if (t.numbersRevealed) {
+      const best = new Set(t.closest || []);
+      list.innerHTML = t.units.map(u => `
+        <div class="pf-row ${best.has(u.key) ? 'best' : ''}">
+          <span class="n">${esc(u.name)}${u.key === key ? ' (ihr)' : ''}</span>
+          <span class="v">${u.guess != null ? fmtNum(u.guess) : '—'}</span>
+          ${u.diff != null ? `<span style="font-size:.8rem;color:var(--text-muted)">±${fmtNum(u.diff)}</span>` : ''}
+        </div>`).join('');
+    }
+    return;
+  }
+
+  // ── FINALE ──
+  const f = s.final;
+  const entry = f.entries.find(e => e.key === key);
+  document.getElementById('pfTitle').textContent = '🏁 FINALE';
+  document.getElementById('pfCategory').textContent = 'Kategorie: ' + f.category;
+  qEl.textContent = f.question || '';
+
+  if (!entry) {
+    status.innerHTML = '<span class="muted">Du nimmst am Finale nicht teil.</span>';
+    return;
+  }
+
+  if (s.phase === 'final_wager') {
+    const max = Math.max(entry.score, 0);
+    document.getElementById('pfMax').textContent = max;
+    if (actor) {
+      show('pfWager', true);
+      if (finalMine.wager != null) {
+        status.innerHTML = `✓ Gesetzt: $${finalMine.wager}<br><span class="muted">Änderbar, bis die Frage aufgedeckt wird</span>`;
+        status.className = 'pf-status ok';
+      } else {
+        status.innerHTML = max > 0
+          ? 'Wie viel setzt ihr? <span class="muted">Die Frage kommt danach.</span>'
+          : 'Keine Punkte zum Setzen — euer Einsatz ist $0.';
+      }
+    } else {
+      status.innerHTML = `👑 ${esc(capName)} setzt euren Einsatz` +
+        (finalMine.wager != null ? `<br><span class="muted">Gesetzt: $${finalMine.wager}</span>` : ' …');
+    }
+    return;
+  }
+
+  const wagerTxt = `<span class="muted">Einsatz: $${finalMine.wager ?? entry.wager ?? 0}</span>`;
+
+  if (s.phase === 'final_question') {
+    const expired = s.timer && s.timer.remaining <= 0;
+    if (actor && !expired) {
+      show('pfAnswer', true);
+      status.innerHTML = finalMine.answer
+        ? `✓ Abgegeben: „${esc(finalMine.answer)}“<br>${wagerTxt}`
+        : wagerTxt;
+      if (finalMine.answer) status.className = 'pf-status ok';
+    } else {
+      status.innerHTML = (actor ? '' : `👑 ${esc(capName)} tippt eure Antwort<br>`) +
+        (finalMine.answer ? `Antwort: „${esc(finalMine.answer)}“<br>` : (expired ? 'Keine Antwort abgegeben<br>' : '')) +
+        wagerTxt;
+    }
+    return;
+  }
+
+  // final_reveal
+  if (entry.correct === null) {
+    status.innerHTML = `Auflösung läuft… 🥁<br>` +
+      (finalMine.answer ? `<span class="muted">Eure Antwort: „${esc(finalMine.answer)}“</span><br>` : '') + wagerTxt;
+  } else {
+    status.innerHTML = entry.correct
+      ? `✓ Richtig! +$${entry.wager}`
+      : `✗ Leider falsch −$${entry.wager}`;
+    status.className = 'pf-status ' + (entry.correct ? 'ok' : 'bad');
+    if (prevFinalCorrect !== entry.correct) {
+      entry.correct ? Sound.correct() : Sound.wrong();
+      vibrate(entry.correct ? [80, 40, 160] : [300]);
+    }
+  }
+  prevFinalCorrect = entry.correct;
+  if (f.answer) {
+    list.innerHTML = `<div class="pf-row"><span class="n">Lösung</span><span class="v" style="font-family:Inter,sans-serif;font-size:1rem">${esc(f.answer)}</span></div>`;
+  }
+}
+
+function rankEntries(s) {
+  return [...(s.scoreboard || s.players)].sort((a, b) =>
+    (b.name === s.winner) - (a.name === s.winner) || b.score - a.score);
 }
 
 // ── TEAM-PICKER (Lobby) ──────────────────────────────────────────────────────
@@ -881,6 +1152,9 @@ function renderTeamPicker(s) {
   wrap.style.display = 'block';
   const list = document.getElementById('teamList');
   list.classList.toggle('compact', (s.teams || []).length > 6);
+  const myTeam = (s.teams || []).find(t => t.id === myTeamId);
+  document.querySelector('#teamPicker .team-divider').textContent =
+    myTeam && myTeam.captain === myName ? '👑 Du bist Kapitän — du setzt im Finale' : 'Wähle dein Team';
   if (!s.teams || s.teams.length === 0) {
     list.innerHTML = '<div style="text-align:center;color:var(--text-muted);font-size:.9rem">Noch keine Teams — gründe das erste!</div>';
     return;
@@ -890,7 +1164,7 @@ function renderTeamPicker(s) {
       <span class="team-swatch" style="background:${t.color}"></span>
       <span style="flex:1">
         <span class="team-card-name">${esc(t.name)}${t.id === myTeamId ? ' ✓' : ''}</span>
-        <span class="team-members">${t.members.map(m => esc(m.name)).join(', ') || 'noch leer'}</span>
+        <span class="team-members">${t.members.map(m => (m.name === t.captain ? '👑 ' : '') + esc(m.name)).join(', ') || 'noch leer'}</span>
       </span>
       <span class="team-card-count">${t.memberCount}</span>
     </button>`).join('');
@@ -1054,7 +1328,7 @@ function renderQuestion(s) {
 
 function renderEnd(s) {
   const mine = myEntry(s);
-  const sorted = [...(s.scoreboard || s.players)].sort((a, b) => b.score - a.score);
+  const sorted = rankEntries(s);
   if (mine && sorted[0] && sorted[0].name === mine.name) { Sound.correct(); vibrate([120,60,120,60,220]); }
   const medals = ['🥇','🥈','🥉'];
   const pClasses = ['p1','p2','p3'];
@@ -1064,6 +1338,7 @@ function renderEnd(s) {
       <div class="podium-emoji">${medals[i]||'🎖️'}</div>
       <div class="podium-name">${esc(p.name)}</div>
       <div class="podium-score">$${p.score}</div>
+      ${p.name === s.winner ? '<div style="font-size:.7rem;color:var(--gold)">⚖️ Stechen gewonnen</div>' : ''}
     </div>`).join('');
 
   document.getElementById('finalScores').innerHTML = sorted.map((p,i) => `

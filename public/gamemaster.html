@@ -458,6 +458,31 @@
   .final-score { font-family: 'Oswald', sans-serif; font-size: 1.3rem; color: var(--gold); }
   .final-score.neg { color: var(--red); }
 
+  /* ── FINALE ── */
+  .fin-title { font-family: 'Oswald', sans-serif; font-size: 1.6rem; color: var(--gold); letter-spacing: 2px; }
+  .fin-cat { font-size: .8rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); font-weight: 700; margin-top: 2px; }
+  .fin-steps { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 14px; }
+  .fin-step { font-size: .72rem; font-weight: 700; padding: 4px 10px; border-radius: 99px; background: var(--surface2); color: var(--text-dim); border: 1px solid var(--border); }
+  .fin-step.on { color: var(--gold); border-color: var(--gold); background: rgba(245,200,66,.1); }
+  .fin-step.done { color: var(--text-muted); }
+  .fin-rows { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+  .fin-row { display: flex; align-items: center; gap: 12px; background: var(--surface2); border: 1.5px solid var(--border); border-radius: var(--radius-sm); padding: 10px 14px; }
+  .fin-row.ok { border-color: rgba(52,211,153,.5); }
+  .fin-row.bad { border-color: rgba(248,113,113,.5); }
+  .fin-row.best { border-color: var(--gold); box-shadow: 0 0 20px var(--gold-glow); }
+  .fin-name { font-weight: 800; min-width: 120px; }
+  .fin-sub { font-size: .72rem; color: var(--text-muted); font-weight: 500; }
+  .fin-mid { flex: 1; min-width: 0; }
+  .fin-ans { font-weight: 700; word-break: break-word; }
+  .fin-ans.empty { color: var(--text-dim); font-weight: 500; font-style: italic; }
+  .fin-num { font-family: 'Oswald', sans-serif; font-size: 1.2rem; color: var(--gold); white-space: nowrap; }
+  .fin-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .fin-mini { padding: 6px 12px; font-size: .8rem; }
+  .fin-qbox { background: var(--surface2); border: 1.5px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 8px; }
+  .fin-qlabel { font-size: .68rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); font-weight: 700; margin-bottom: 4px; }
+  .cap-chip { cursor: pointer; border-radius: 4px; padding: 0 3px; }
+  .cap-chip:hover { background: var(--border); color: var(--text); }
+
   /* ── TOAST ── */
   #toast {
     position: fixed;
@@ -534,7 +559,7 @@
         <button class="btn btn-ghost" onclick="gmCreateTeam()">+ Team</button>
       </div>
       <div style="font-size:.8rem;color:var(--text-muted);margin-top:8px">
-        Spieler können auch selbst Teams gründen und beitreten.
+        Spieler können auch selbst Teams gründen und beitreten. 👑 = Kapitän (setzt im Finale) — Namen anklicken zum Ändern.
       </div>
     </div>
 
@@ -563,7 +588,8 @@
 <div id="pageGame" class="page">
   <div class="game-grid">
     <div style="overflow-y:auto; max-height:calc(100vh - 90px);">
-      <div class="board-wrap"><div class="board" id="gmBoard"></div></div>
+      <div id="finalPanel" class="q-panel" style="display:none;margin-top:0"></div>
+      <div class="board-wrap" id="gmBoardWrap"><div class="board" id="gmBoard"></div></div>
       <div id="questionPanel" style="display:none" class="q-panel">
         <div class="q-panel-header">
           <div class="q-value-pill" id="gmQValue"></div>
@@ -645,7 +671,11 @@
           <div class="progress-label" id="gmProgress">0 / 0 Fragen gespielt</div>
           <div class="progress-bar-bg"><div class="progress-bar-fill" id="gmProgressBar" style="width:0%"></div></div>
         </div>
-        <button class="btn btn-danger" style="margin-top:16px; width:100%" onclick="endGame()">Spiel beenden</button>
+        <button class="btn btn-primary" id="btnFinalStart" style="margin-top:16px; width:100%; justify-content:center" onclick="finalStart()">🏁 Finale starten</button>
+        <div id="finalStartHint" style="font-size:.72rem;color:var(--text-muted);margin-top:6px;display:none">
+          Keine Finalfrage im Quiz — im Editor unter „🏁 Finale“ anlegen.
+        </div>
+        <button class="btn btn-danger" style="margin-top:10px; width:100%; justify-content:center" onclick="endGame()">Spiel beenden</button>
       </div>
     </div>
   </div>
@@ -851,11 +881,197 @@ function updateState(s) {
     showPage('pageEnd');
   } else {
     if (!document.getElementById('pageGame').classList.contains('active')) showPage('pageGame');
-    renderBoard(s);
-    renderScoreboard(s);
+    const inFinal = phase.startsWith('final_') || phase === 'tiebreak';
+    document.getElementById('gmBoardWrap').style.display = inFinal ? 'none' : '';
+    document.getElementById('finalPanel').style.display = inFinal ? 'block' : 'none';
+    if (!editingScoreId) renderScoreboard(s);
     renderProgress(s);
-    renderQuestion(s);
+    if (inFinal) {
+      document.getElementById('questionPanel').style.display = 'none';
+      renderFinal(s);
+    } else {
+      renderBoard(s);
+      renderQuestion(s);
+    }
   }
+}
+
+// ── FINALE ───────────────────────────────────────────────────────────────────
+function setCaptain(teamId, name) {
+  socket.emit('gm:set_captain', { teamId, name }, (res) => {
+    if (res?.error) toast(res.error, 'err'); else toast('👑 ' + name + ' ist jetzt Kapitän', 'ok');
+  });
+}
+
+function finalStart() {
+  if (!confirm('Finale starten? Danach geht es nicht mehr zurück aufs Spielbrett (außer per Abbrechen vor der Auflösung).')) return;
+  socket.emit('gm:final_start', {}, (res) => { if (res?.error) toast(res.error, 'err', 4000); });
+}
+
+function finalCancel() {
+  if (!confirm('Finale abbrechen und zurück zum Spielbrett?')) return;
+  socket.emit('gm:final_cancel', {}, (res) => { if (res?.error) toast(res.error, 'err'); });
+}
+
+function finalShowQuestion() {
+  const missing = (state.final?.entries || []).filter(e => !e.hasWagered);
+  if (missing.length && !confirm(`Noch kein Einsatz von: ${missing.map(e => e.name).join(', ')}\nDiese spielen mit $0. Trotzdem aufdecken?`)) return;
+  socket.emit('gm:final_show_question');
+}
+
+function finalTimer(sec) { socket.emit('gm:final_timer', { seconds: sec }, (res) => { if (res?.error) toast(res.error, 'err'); }); }
+
+function finalJudge(key, correct) {
+  if (state.phase === 'final_question') {
+    const missing = (state.final?.entries || []).filter(e => !e.hasAnswered);
+    if (missing.length && !confirm(`Noch keine Antwort von: ${missing.map(e => e.name).join(', ')}\nMit dem ersten Aufdecken werden alle Antworten gesperrt. Weiter?`)) return;
+  }
+  socket.emit('gm:final_judge', { key, correct });
+}
+
+function finalShowAnswer() { socket.emit('gm:final_show_answer'); }
+
+function finalFinish(extra) {
+  const unjudged = (state.final?.entries || []).filter(e => e.correct === null);
+  if (!extra && unjudged.length && !confirm(`Noch nicht aufgedeckt: ${unjudged.map(e => e.name).join(', ')}\n(Punkte bleiben unverändert.) Trotzdem abschließen?`)) return;
+  socket.emit('gm:final_finish', extra || {}, (res) => {
+    if (res?.error) return toast(res.error, 'err');
+    if (res?.needTiebreakQuestion) {
+      const q = prompt(`Gleichstand zwischen ${res.tied.join(' & ')}!\nIm Quiz ist keine Schätzfrage hinterlegt. Schätzfrage eingeben (Abbrechen = ohne Stechen beenden):`);
+      if (!q) {
+        if (confirm('Ohne Stechen beenden (geteilter Sieg)?')) finalFinish({ skipTiebreak: true });
+        return;
+      }
+      const a = prompt('Richtige Zahl:');
+      if (a === null) return;
+      finalFinish({ question: q, answer: a });
+    }
+  });
+}
+
+function tiebreakReveal(what) { socket.emit('gm:tiebreak_reveal', { what }); }
+
+function pickWinner(key, name) {
+  if (!confirm(`${name} gewinnt das Stechen?`)) return;
+  socket.emit('gm:pick_winner', { key }, (res) => { if (res?.error) toast(res.error, 'err'); });
+}
+
+function fmtNum(n) { return n == null ? '' : Number(n).toLocaleString('de-DE'); }
+
+function renderFinal(s) {
+  const el = document.getElementById('finalPanel');
+  const f = s.final;
+  const steps = [
+    ['final_wager', '1 · Einsätze'],
+    ['final_question', '2 · Frage & Antworten'],
+    ['final_reveal', '3 · Auflösung'],
+    ['tiebreak', '4 · Stechen'],
+  ];
+  const curIdx = steps.findIndex(x => x[0] === s.phase);
+  const stepHtml = `<div class="fin-steps">${steps.map(([, label], i) =>
+    `<span class="fin-step ${i === curIdx ? 'on' : i < curIdx ? 'done' : ''}">${label}</span>`).join('')}</div>`;
+  const dot = c => c ? `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${c};margin-right:6px"></span>` : '';
+  const capLine = e => e.isTeam && e.captain ? `<div class="fin-sub">👑 ${esc(e.captain)}</div>` : '';
+
+  if (s.phase === 'tiebreak') {
+    const t = s.tiebreak;
+    const closest = new Set(t.closest || []);
+    el.innerHTML = `
+      <div class="fin-title">⚖️ STECHEN</div>
+      <div class="fin-cat">Gleichstand — nur diese schätzen</div>
+      ${stepHtml}
+      <div class="fin-qbox"><div class="fin-qlabel">Schätzfrage</div><div class="q-text" style="margin:0">${esc(t.question)}</div></div>
+      <div class="answer-box"><div class="answer-label">Richtige Zahl</div><div class="answer-text">${fmtNum(t.answer)}</div></div>
+      <div class="fin-rows">
+        ${t.units.map(u => `
+          <div class="fin-row ${closest.has(u.key) && u.hasGuessed ? 'best' : ''}">
+            <div class="fin-name">${dot(u.color)}${esc(u.name)}${u.captain && u.captain !== u.name ? `<div class="fin-sub">👑 ${esc(u.captain)}</div>` : ''}</div>
+            <div class="fin-mid">
+              ${u.hasGuessed
+                ? `<span class="fin-num">${fmtNum(u.guess)}</span> <span class="fin-sub">· Abstand ${fmtNum(u.diff)}</span>`
+                : '<span class="fin-ans empty">wartet auf Schätzung…</span>'}
+              ${closest.has(u.key) && u.hasGuessed ? ' <span style="color:var(--gold);font-weight:800">← am nächsten</span>' : ''}
+            </div>
+            <button class="btn btn-success fin-mini" onclick="pickWinner(this.dataset.k, this.dataset.n)" data-k="${esc(u.key)}" data-n="${esc(u.name)}">🏆 Sieger</button>
+          </div>`).join('')}
+      </div>
+      <div class="fin-actions">
+        <button class="btn ${t.numbersRevealed ? 'btn-ghost' : 'btn-primary'}" onclick="tiebreakReveal('numbers')" ${t.numbersRevealed ? 'disabled' : ''}>
+          ${t.numbersRevealed ? '✓ Zahlen gezeigt' : '📣 Zahlen auf Display zeigen (sperrt Eingabe)'}</button>
+        <button class="btn ${t.answerRevealed ? 'btn-ghost' : 'btn-primary'}" onclick="tiebreakReveal('answer')" ${t.answerRevealed ? 'disabled' : ''}>
+          ${t.answerRevealed ? '✓ Lösung gezeigt' : '🎯 Lösung aufdecken'}</button>
+      </div>`;
+    return;
+  }
+
+  const qBox = `
+    <div class="fin-qbox"><div class="fin-qlabel">Finalfrage${s.phase === 'final_wager' ? ' (noch verborgen)' : ''}</div>
+      <div class="q-text" style="margin:0">${esc(f.question || '')}</div></div>
+    <div class="answer-box"><div class="answer-label">Antwort</div><div class="answer-text">${esc(f.answer || '—')}</div></div>`;
+
+  if (s.phase === 'final_wager') {
+    const done = f.entries.filter(e => e.hasWagered).length;
+    el.innerHTML = `
+      <div class="fin-title">🏁 FINALE</div>
+      <div class="fin-cat">Kategorie: ${esc(f.category)}</div>
+      ${stepHtml}
+      ${qBox}
+      <div class="fin-qlabel" style="margin-top:6px">Einsätze (${done}/${f.entries.length})</div>
+      <div class="fin-rows">
+        ${f.entries.map(e => `
+          <div class="fin-row ${e.hasWagered ? 'ok' : ''}">
+            <div class="fin-name">${dot(e.color)}${esc(e.name)}${capLine(e)}</div>
+            <div class="fin-mid fin-sub">Stand $${e.score}</div>
+            <div class="fin-num">${e.hasWagered ? '$' + e.wager : '<span class="fin-ans empty">…</span>'}</div>
+          </div>`).join('')}
+      </div>
+      <div class="fin-actions">
+        <button class="btn btn-primary btn-lg" onclick="finalShowQuestion()">Frage aufdecken →</button>
+        <button class="btn btn-ghost" onclick="finalCancel()">Finale abbrechen</button>
+      </div>`;
+    return;
+  }
+
+  // final_question / final_reveal — Antworten live, aufdecken per Klick.
+  // Aufdeck-Reihenfolge: niedrigster Stand zuerst (mehr Spannung)
+  const entries = [...f.entries].sort((a, b) => (a.score - (a.correct === null ? 0 : (a.correct ? a.wager : -a.wager)))
+                                              - (b.score - (b.correct === null ? 0 : (b.correct ? b.wager : -b.wager))));
+  const answered = f.entries.filter(e => e.hasAnswered).length;
+  const timer = s.timer
+    ? `<div class="timer-display ${s.timer.remaining <= 5 && s.timer.remaining > 0 ? 'urgent' : ''}" style="margin:0">
+         <div class="timer-clock ${s.timer.remaining <= 5 && s.timer.remaining > 0 ? 'urgent' : ''}">${s.timer.remaining}s</div>
+         <div style="font-size:.8rem;color:var(--text-muted)">${s.timer.remaining > 0 ? 'Antwortzeit läuft' : 'Zeit abgelaufen — Antworten gesperrt'}</div></div>`
+    : '';
+  el.innerHTML = `
+    <div class="fin-title">🏁 FINALE</div>
+    <div class="fin-cat">Kategorie: ${esc(f.category)}</div>
+    ${stepHtml}
+    ${qBox}
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      ${s.phase === 'final_question' && !s.timer ? `
+        <button class="btn btn-ghost fin-mini" onclick="finalTimer(30)">⏱ 30s Timer</button>
+        <button class="btn btn-ghost fin-mini" onclick="finalTimer(60)">⏱ 60s Timer</button>` : ''}
+      ${timer}
+      <span class="fin-sub">${answered}/${f.entries.length} Antworten</span>
+    </div>
+    <div class="fin-rows">
+      ${entries.map(e => `
+        <div class="fin-row ${e.correct === true ? 'ok' : e.correct === false ? 'bad' : ''}">
+          <div class="fin-name">${dot(e.color)}${esc(e.name)}${capLine(e)}<div class="fin-sub">Stand $${e.score}</div></div>
+          <div class="fin-mid">
+            <div class="${e.answer ? 'fin-ans' : 'fin-ans empty'}">${e.answer ? esc(e.answer) : 'keine Antwort'}</div>
+            <div class="fin-sub">Einsatz $${e.wager}${e.correct === null ? '' : e.correct ? ' · ✓ +' + e.wager : ' · ✗ −' + e.wager}</div>
+          </div>
+          <button class="btn btn-success fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, true)" ${e.correct === true ? 'disabled' : ''}>✓</button>
+          <button class="btn btn-danger fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, false)" ${e.correct === false ? 'disabled' : ''}>✗</button>
+        </div>`).join('')}
+    </div>
+    <div class="fin-sub" style="margin-bottom:8px">Klick auf ✓/✗ deckt die Einheit auf dem Display auf. Tipp: von unten nach oben aufdecken.</div>
+    <div class="fin-actions">
+      <button class="btn btn-ghost" onclick="finalShowAnswer()" ${f.answerShown ? 'disabled' : ''}>${f.answerShown ? '✓ Lösung angezeigt' : '💡 Lösung auf Display zeigen'}</button>
+      <button class="btn btn-primary btn-lg" onclick="finalFinish()">Finale abschließen →</button>
+      ${s.phase === 'final_question' ? '<button class="btn btn-ghost" onclick="finalCancel()">Abbrechen</button>' : ''}
+    </div>`;
 }
 
 // ── MODUS / TEAMS / LOCKOUT ──────────────────────────────────────────────────
@@ -924,7 +1140,10 @@ function renderLobby(s) {
           <span style="flex:1">
             <strong>${esc(t.name)}</strong>
             <div style="font-size:.78rem;color:var(--text-muted)">
-              ${t.members.map(m => esc(m.name)).join(', ') || 'noch leer'}
+              ${t.members.map(m => m.name === t.captain
+                  ? `<span title="Kapitän">👑 ${esc(m.name)}</span>`
+                  : `<span class="cap-chip" title="Zum Kapitän machen" onclick="setCaptain('${t.id}', this.dataset.n)" data-n="${esc(m.name)}">${esc(m.name)}</span>`
+                ).join(', ') || 'noch leer'}
             </div>
           </span>
           <span style="color:var(--text-muted);font-size:.85rem">${t.memberCount}</span>
@@ -1001,8 +1220,12 @@ function renderScoreboard(s) {
     const dot = (isTeams && p.color)
       ? `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${p.color};margin-right:6px"></span>`
       : '';
+    const cap = isTeams ? (s.teams || []).find(t => t.id === p.id)?.captain : null;
     const sub = (isTeams && p.members)
-      ? `<div style="font-size:.72rem;color:var(--text-dim)">${p.members.map(m => esc(m.name)).join(', ')}</div>`
+      ? `<div style="font-size:.72rem;color:var(--text-dim)">${p.members.map(m => m.name === cap
+          ? '👑 ' + esc(m.name)
+          : `<span class="cap-chip" title="Zum Kapitän machen" onclick="setCaptain('${p.id}', this.dataset.n)" data-n="${esc(m.name)}">${esc(m.name)}</span>`
+        ).join(', ')}</div>`
       : '';
     return `
     <div class="score-row">
@@ -1021,6 +1244,16 @@ function renderProgress(s) {
   const pct = all.length ? Math.round(done / all.length * 100) : 0;
   document.getElementById('gmProgress').textContent = `${done} / ${all.length} Fragen gespielt`;
   document.getElementById('gmProgressBar').style.width = pct + '%';
+  const fb = document.getElementById('btnFinalStart');
+  fb.disabled = !s.hasFinal || s.phase !== 'board';
+  fb.style.display = (s.phase.startsWith('final_') || s.phase === 'tiebreak') ? 'none' : '';
+  document.getElementById('finalStartHint').style.display = s.hasFinal ? 'none' : 'block';
+}
+
+// Punkte absteigend; bei Stechen steht der Sieger vorn
+function rankEntries(s) {
+  return [...(s.scoreboard || s.players)].sort((a, b) =>
+    (b.name === s.winner) - (a.name === s.winner) || b.score - a.score);
 }
 
 function renderQuestion(s) {
@@ -1126,7 +1359,7 @@ function renderQuestion(s) {
 }
 
 function renderEnd(s) {
-  const sorted = [...(s.scoreboard || s.players)].sort((a, b) => b.score - a.score);
+  const sorted = rankEntries(s);
   const medals = ['🥇','🥈','🥉'];
   const cls = ['p1','p2','p3'];
   document.getElementById('endPodium').innerHTML = sorted.slice(0,3).map((p,i) => `
@@ -1134,6 +1367,7 @@ function renderEnd(s) {
       <div class="podium-emoji">${medals[i]||'🎖️'}</div>
       <div class="podium-name">${esc(p.name)}</div>
       <div class="podium-score">$${p.score}</div>
+      ${p.name === s.winner ? '<div style="font-size:.75rem;color:var(--gold)">⚖️ Stechen gewonnen</div>' : ''}
     </div>`).join('');
   document.getElementById('endScores').innerHTML = sorted.map((p,i) => `
     <div class="final-row">

@@ -40,3 +40,7 @@ ALTER TABLE quizzes ENABLE ROW LEVEL SECURITY;
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('media', 'media', true)
 ON CONFLICT (id) DO UPDATE SET public = true;
+
+-- ─── Finale (Final Jeopardy + Schätzfrage bei Gleichstand) ─────────────────
+-- Bei bestehenden Projekten einmalig nachziehen:
+ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS final_round jsonb;

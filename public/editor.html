@@ -130,6 +130,20 @@
     color: var(--text-muted);
   }
   .preset-chip:hover { border-color: var(--gold); color: var(--gold); }
+  .final-input {
+    background: var(--surface2);
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 13px;
+    color: var(--text);
+    font-size: .95rem;
+    font-family: inherit;
+    outline: none;
+    transition: border-color .2s;
+  }
+  .final-input:focus { border-color: var(--gold); }
+  .final-card { background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .final-hint { font-size: .82rem; color: var(--text-muted); line-height: 1.5; }
 
   /* ── MAIN ── */
   .main-panel { flex: 1; overflow-y: auto; padding: 24px; }
@@ -348,6 +362,13 @@
     </div>
     <div class="cat-list" id="catList"></div>
     <div class="preset-section">
+      <div class="cat-item final-item" id="finalItem" onclick="selectFinal()">
+        <div class="cat-item-dot"></div>
+        <span class="cat-item-name">🏁 Finale</span>
+        <span id="finalItemState" style="font-size:.7rem;color:var(--text-muted)"></span>
+      </div>
+    </div>
+    <div class="preset-section">
       <div class="sidebar-section-label">Punkte-Preset</div>
       <div class="preset-chips">
         <div class="preset-chip" onclick="applyPreset([100,200,300,400,500])">100–500</div>
@@ -390,6 +411,7 @@ async function init() {
       }
     } catch { toast('Ladefehler', 'err'); }
   }
+  renderFinalItemState();
 }
 
 function toast(msg, type = '', dur = 2500) {
@@ -423,15 +445,19 @@ async function saveQuiz() {
         body: JSON.stringify(quiz)
       });
       const saved = await res.json();
+      if (!res.ok) throw new Error(saved.error || 'Fehler beim Speichern');
       quiz.id = saved.id;
       history.replaceState(null, '', `?id=${quiz.id}`);
     }
-    if (!res.ok) throw new Error();
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Fehler beim Speichern');
+    }
     const status = document.getElementById('saveStatus');
     status.textContent = '✓ Gespeichert';
     status.className = 'save-status saved';
     setTimeout(() => { status.textContent = ''; status.className = 'save-status'; }, 2500);
-  } catch { toast('Fehler beim Speichern', 'err'); }
+  } catch (e) { toast(e.message || 'Fehler beim Speichern', 'err', 8000); }
   btn.disabled = false;
 }
 
@@ -451,6 +477,7 @@ function defaultQuestions() {
 function deleteCat(idx) {
   if (!confirm('Kategorie löschen?')) return;
   quiz.categories.splice(idx, 1);
+  if (activeCatIdx === 'final') { renderSidebar(); return; }
   activeCatIdx = Math.min(activeCatIdx, quiz.categories.length - 1);
   renderSidebar();
   if (quiz.categories.length === 0) {
@@ -467,7 +494,76 @@ function selectCat(idx) {
   renderCatEditor(idx);
 }
 
+// ── FINALE ───────────────────────────────────────────────────────────────────
+function finalData() {
+  if (!quiz.final_round) {
+    quiz.final_round = { category: '', question: '', answer: '', tiebreakQuestion: '', tiebreakAnswer: '' };
+  }
+  return quiz.final_round;
+}
+
+function selectFinal() {
+  activeCatIdx = 'final';
+  renderSidebar();
+  const f = finalData();
+  document.getElementById('mainPanel').innerHTML = `
+    <div class="cat-editor">
+      <div class="final-card">
+        <div class="section-label">🏁 Finale — alle setzen Punkte</div>
+        <div class="final-hint">
+          Vor der Frage sehen alle nur die Kategorie. Jeder Teamkapitän (bzw. jeder Spieler im Solo-Modus)
+          setzt 0 bis zur eigenen Punktzahl. Dann wird die Frage aufgedeckt, die Kapitäne tippen ihre Antwort
+          aufs Handy und du deckst nacheinander auf: richtig = +Einsatz, falsch = −Einsatz.
+        </div>
+        <div class="field">
+          <div class="field-label">Kategorie (wird vor dem Setzen gezeigt)</div>
+          <input class="final-input" type="text" placeholder="z.B. Weltgeschichte" value="${esc(f.category||'')}"
+                 oninput="setFinal('category', this.value)">
+        </div>
+        <div class="field">
+          <div class="field-label">Finalfrage</div>
+          <textarea placeholder="Frage eingeben…" oninput="setFinal('question', this.value)">${esc(f.question||'')}</textarea>
+        </div>
+        <div class="field">
+          <div class="field-label">Antwort (nur Gamemaster)</div>
+          <textarea placeholder="Antwort eingeben…" style="min-height:52px" oninput="setFinal('answer', this.value)">${esc(f.answer||'')}</textarea>
+        </div>
+      </div>
+      <div class="final-card">
+        <div class="section-label">⚖️ Stechen bei Gleichstand — Schätzfrage</div>
+        <div class="final-hint">
+          Nur wenn nach dem Finale mehrere ganz oben punktgleich sind. Nur diese tippen eine Zahl ein,
+          du liest die Zahlen vor, deckst die Lösung auf und klickst den Sieger an.
+          Leer lassen = du wirst im Spiel gefragt, falls es nötig wird.
+        </div>
+        <div class="field">
+          <div class="field-label">Schätzfrage</div>
+          <textarea placeholder="z.B. Wie hoch ist der Eiffelturm in Metern?" oninput="setFinal('tiebreakQuestion', this.value)">${esc(f.tiebreakQuestion||'')}</textarea>
+        </div>
+        <div class="field">
+          <div class="field-label">Richtige Zahl</div>
+          <input class="final-input" type="text" inputmode="decimal" placeholder="z.B. 330" style="max-width:220px"
+                 value="${esc(f.tiebreakAnswer ?? '')}" oninput="setFinal('tiebreakAnswer', this.value)">
+        </div>
+      </div>
+    </div>`;
+}
+
+function setFinal(field, val) {
+  finalData()[field] = val;
+  renderFinalItemState();
+}
+
+function renderFinalItemState() {
+  const el = document.getElementById('finalItemState');
+  if (!el) return;
+  el.textContent = quiz.final_round?.question ? '✓' : 'leer';
+  el.style.color = quiz.final_round?.question ? 'var(--green)' : 'var(--text-muted)';
+}
+
 function renderSidebar() {
+  document.getElementById('finalItem').classList.toggle('active', activeCatIdx === 'final');
+  renderFinalItemState();
   document.getElementById('catList').innerHTML = quiz.categories.map((c, i) => `
     <div class="cat-item ${i === activeCatIdx ? 'active' : ''}" onclick="selectCat(${i})">
       <div class="cat-item-dot"></div>
@@ -477,7 +573,7 @@ function renderSidebar() {
 }
 
 function applyPreset(values) {
-  if (activeCatIdx === null) return toast('Erst eine Kategorie auswählen', 'err');
+  if (activeCatIdx === null || activeCatIdx === 'final') return toast('Erst eine Kategorie auswählen', 'err');
   const cat = quiz.categories[activeCatIdx];
   cat.questions = values.map(v => {
     const ex = cat.questions.find(q => q.value === v);

@@ -163,8 +163,11 @@ app.post('/api/quizzes', requireGM, async (req, res) => {
     categories: req.body.categories || [],
     user_id: req.session.userId || null,
   };
+  // Nur mitsenden, wenn gesetzt — so funktionieren Quizze ohne Finale auch,
+  // solange die Spalte final_round noch nicht angelegt wurde.
+  if (req.body.final_round) quiz.final_round = req.body.final_round;
   const { data, error } = await supabase.from('quizzes').insert(quiz).select().single();
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) return res.status(500).json({ error: dbErrorMessage(error) });
   res.json(data);
 });
 
@@ -184,9 +187,18 @@ app.put('/api/quizzes/:id', requireGM, async (req, res) => {
     .eq('id', id)
     .select()
     .single();
-  if (error || !data) return res.status(404).json({ error: error?.message || 'Not found' });
+  if (error) return res.status(500).json({ error: dbErrorMessage(error) });
+  if (!data) return res.status(404).json({ error: 'Not found' });
   res.json(data);
 });
+
+function dbErrorMessage(error) {
+  if (/final_round/.test(error?.message || '')) {
+    return 'Für das Finale fehlt die DB-Spalte. Einmalig im Supabase SQL-Editor ausführen: '
+      + 'ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS final_round jsonb;';
+  }
+  return error?.message || 'Datenbankfehler';
+}
 
 app.delete('/api/quizzes/:id', requireGM, async (req, res) => {
   const { id } = req.params;
@@ -276,6 +288,11 @@ async function createRoom(quizId, gamemasterSocketId) {
     // Timer state
     timer: null,         // { duration: 30, remaining: 30, running: false }
     timerInterval: null, // server-side interval handle
+    // Finale (Final Jeopardy) + Stechen bei Gleichstand
+    finalData: quiz.final_round || null, // { category, question, answer, tiebreakQuestion, tiebreakAnswer }
+    final: null,         // { category, question, answer, answerShown, entries: { key: { wager, answer, correct } } }
+    tiebreak: null,      // { question, answer, keys, guesses, numbersRevealed, answerRevealed }
+    winnerName: null,
   };
   return rooms[code];
 }
@@ -379,6 +396,153 @@ function scoreboard(room) {
   }));
 }
 
+// ─── FINALE-HELPER ───────────────────────────────────────────────────────────
+// Eine "Einheit" im Finale ist ein Team (Team-Modus) oder ein Spieler (Solo).
+// Schlüssel sind stabil über Reconnects: 'team:<id>' bzw. 'p:<name klein>'.
+
+function teamMembers(room, teamId) {
+  return Object.values(room.players).filter(p => p.teamId === teamId);
+}
+
+// Kapitän = Teamgründer. Ist er offline, übernimmt das erste Mitglied, das
+// online ist — sonst könnte ein Team im Finale nicht setzen.
+function captainName(room, teamId) {
+  const team = room.teams[teamId];
+  if (!team) return null;
+  const members = teamMembers(room, teamId);
+  const cap = members.find(p => p.name === team.captain);
+  if (cap && cap.online) return cap.name;
+  const firstOnline = members.find(p => p.online);
+  if (firstOnline) return firstOnline.name;
+  return cap ? cap.name : (members[0]?.name || null);
+}
+
+function unitKeyOf(room, socketId) {
+  const p = room.players[socketId];
+  if (!p) return null;
+  if (room.mode === 'teams') return p.teamId ? 'team:' + p.teamId : null;
+  return 'p:' + p.name.toLowerCase();
+}
+
+function unitInfo(room, key) {
+  if (key.startsWith('team:')) {
+    const t = room.teams[key.slice(5)];
+    if (!t) return null;
+    return { key, name: t.name, color: t.color, score: t.score, isTeam: true, captain: captainName(room, t.id) };
+  }
+  const p = Object.values(room.players).find(pl => 'p:' + pl.name.toLowerCase() === key);
+  if (!p) return null;
+  return { key, name: p.name, color: null, score: p.score, isTeam: false, captain: p.name };
+}
+
+function addUnitScore(room, key, delta) {
+  if (key.startsWith('team:')) {
+    const t = room.teams[key.slice(5)];
+    if (t) t.score += delta;
+    return;
+  }
+  const p = Object.values(room.players).find(pl => 'p:' + pl.name.toLowerCase() === key);
+  if (p) p.score += delta;
+}
+
+function finalUnitKeys(room) {
+  if (room.mode === 'teams') {
+    return Object.values(room.teams)
+      .filter(t => teamMembers(room, t.id).length > 0)
+      .map(t => 'team:' + t.id);
+  }
+  return Object.values(room.players).map(p => 'p:' + p.name.toLowerCase());
+}
+
+// Einheit, für die dieser Socket eingeben darf — im Team nur der Kapitän
+function finalActorKey(room, socketId) {
+  const key = unitKeyOf(room, socketId);
+  if (!key) return null;
+  const p = room.players[socketId];
+  if (key.startsWith('team:') && captainName(room, p.teamId) !== p.name) return null;
+  return key;
+}
+
+// Eigene Eingaben (Einsatz, Antwort, Schätzung) gehen nur an die eigene
+// Einheit — der Broadcast an alle verrät sie erst bei der Auflösung.
+function sendUnitPrivate(room, key) {
+  const e = room.final?.entries[key];
+  const guess = room.tiebreak?.guesses[key];
+  for (const sid of Object.keys(room.players)) {
+    if (unitKeyOf(room, sid) !== key) continue;
+    io.to(sid).emit('final:mine', {
+      wager: e ? e.wager : null,
+      answer: e ? e.answer : '',
+      guess: guess ?? null,
+    });
+  }
+}
+
+function finalPublic(room, full) {
+  const f = room.final;
+  if (!f) return null;
+  return {
+    category: f.category,
+    question: (full || room.phase !== 'final_wager') ? f.question : null,
+    answer: (full || f.answerShown) ? f.answer : null,
+    answerShown: !!f.answerShown,
+    entries: Object.entries(f.entries).map(([key, e]) => {
+      const u = unitInfo(room, key);
+      if (!u) return null;
+      const show = full || e.correct !== null;
+      return {
+        key, name: u.name, color: u.color, score: u.score, captain: u.captain, isTeam: u.isTeam,
+        hasWagered: e.wager !== null,
+        hasAnswered: !!e.answer,
+        wager: show ? e.wager : null,
+        answer: show ? e.answer : null,
+        correct: e.correct,
+      };
+    }).filter(Boolean),
+  };
+}
+
+function tiebreakClosest(t) {
+  const diffs = t.keys
+    .filter(k => t.guesses[k] != null)
+    .map(k => ({ k, d: Math.abs(t.guesses[k] - t.answer) }));
+  if (!diffs.length) return [];
+  const min = Math.min(...diffs.map(x => x.d));
+  return diffs.filter(x => x.d === min).map(x => x.k);
+}
+
+function tiebreakPublic(room, full) {
+  const t = room.tiebreak;
+  if (!t) return null;
+  const showGuesses = full || t.numbersRevealed;
+  const showAnswer = full || t.answerRevealed;
+  return {
+    question: t.question,
+    answer: showAnswer ? t.answer : null,
+    numbersRevealed: !!t.numbersRevealed,
+    answerRevealed: !!t.answerRevealed,
+    units: t.keys.map(key => {
+      const u = unitInfo(room, key);
+      if (!u) return null;
+      const g = t.guesses[key];
+      return {
+        key, name: u.name, color: u.color, score: u.score, captain: u.captain,
+        hasGuessed: g != null,
+        guess: showGuesses ? (g ?? null) : null,
+        diff: (showAnswer && g != null) ? Math.abs(g - t.answer) : null,
+      };
+    }).filter(Boolean),
+    closest: showAnswer ? tiebreakClosest(t) : [],
+  };
+}
+
+function parseNumber(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : NaN;
+  const s = String(v ?? '').trim().replace(/\s/g, '').replace(',', '.');
+  if (!s) return NaN;
+  return Number(s);
+}
+
 function roomPublicState(room) {
   return {
     code: room.code,
@@ -398,6 +562,7 @@ function roomPublicState(room) {
     mode: room.mode,
     teams: Object.values(room.teams).map(t => ({
       id: t.id, name: t.name, score: t.score, color: t.color,
+      captain: captainName(room, t.id),
       memberCount: Object.values(room.players).filter(p => p.teamId === t.id).length,
       members: Object.values(room.players)
         .filter(p => p.teamId === t.id)
@@ -425,6 +590,10 @@ function roomPublicState(room) {
       remaining: room.timer.remaining,
       running: room.timer.running,
     } : null,
+    hasFinal: !!room.finalData?.question,
+    final: finalPublic(room, false),
+    tiebreak: tiebreakPublic(room, false),
+    winner: room.winnerName || null,
   };
 }
 
@@ -454,6 +623,9 @@ function gamemasterState(room) {
       answer: activeQ(room)?.answer,
     };
   }
+  pub.final = finalPublic(room, true);
+  pub.tiebreak = tiebreakPublic(room, true);
+  pub.hasTiebreak = !!room.finalData?.tiebreakQuestion;
   return pub;
 }
 
@@ -518,7 +690,10 @@ io.on('connection', (socket) => {
       if (room.mode !== 'teams') room.lockedOut.delete(existing.socketId);
       socket.join(room.code);
       broadcastRoom(room);
-      return cb({ ok: true, state: roomPublicState(room), playerId: socket.id, rejoined: true });
+      cb({ ok: true, state: roomPublicState(room), playerId: socket.id, rejoined: true });
+      const key = unitKeyOf(room, socket.id);
+      if (key && (room.final || room.tiebreak)) sendUnitPrivate(room, key);
+      return;
     }
 
     const nameTaken = Object.values(room.players).find(
@@ -602,10 +777,22 @@ io.on('connection', (socket) => {
     if (room.phase !== 'lobby') return cb?.({ error: 'Spiel läuft bereits' });
     const r = createTeam(room, name);
     if (r.error) return cb?.({ error: r.error });
+    leaveTeam(room, room.players[socket.id]);
     room.players[socket.id].teamId = r.team.id;
+    // Wer das Team gründet, ist Kapitän (setzt im Finale den Einsatz)
+    r.team.captain = room.players[socket.id].name;
     broadcastRoom(room);
     cb?.({ ok: true, teamId: r.team.id });
   });
+
+  // Spieler verlässt sein bisheriges Team: war er Kapitän, rückt der Nächste nach
+  function leaveTeam(room, player) {
+    const old = player.teamId && room.teams[player.teamId];
+    player.teamId = null;
+    if (old && old.captain === player.name) {
+      old.captain = teamMembers(room, old.id)[0]?.name || null;
+    }
+  }
 
   socket.on('player:join_team', ({ teamId }, cb) => {
     const room = getRoomBySocket(socket.id);
@@ -613,9 +800,31 @@ io.on('connection', (socket) => {
     if (room.mode !== 'teams') return cb?.({ error: 'Kein Team-Modus' });
     if (room.phase !== 'lobby') return cb?.({ error: 'Spiel läuft bereits' });
     if (!room.teams[teamId]) return cb?.({ error: 'Team nicht gefunden' });
-    room.players[socket.id].teamId = teamId;
+    const player = room.players[socket.id];
+    if (player.teamId !== teamId) {
+      leaveTeam(room, player);
+      player.teamId = teamId;
+      const team = room.teams[teamId];
+      const capStillIn = teamMembers(room, teamId).some(p => p.name === team.captain);
+      if (!capStillIn) team.captain = player.name;
+    }
     broadcastRoom(room);
     cb?.({ ok: true, teamId });
+  });
+
+  // GM legt den Kapitän fest (Lobby oder später, z.B. wenn jemand gegangen ist)
+  socket.on('gm:set_captain', ({ teamId, name }, cb) => {
+    const room = getRoomBySocket(socket.id);
+    if (!room || room.gamemasterId !== socket.id) return;
+    const team = room.teams[teamId];
+    if (!team) return cb?.({ error: 'Team nicht gefunden' });
+    if (!teamMembers(room, teamId).some(p => p.name === name)) {
+      return cb?.({ error: 'Spieler ist nicht in diesem Team' });
+    }
+    team.captain = name;
+    broadcastRoom(room);
+    if (room.final || room.tiebreak) sendUnitPrivate(room, 'team:' + teamId);
+    cb?.({ ok: true });
   });
 
   socket.on('observer:join', ({ code }, cb) => {
@@ -867,6 +1076,229 @@ io.on('connection', (socket) => {
     const room = getRoomBySocket(socket.id);
     if (!room || room.gamemasterId !== socket.id) return;
     io.to(room.code).emit('media:sync', { action, time });
+    cb?.({ ok: true });
+  });
+
+  // ─── FINALE ────────────────────────────────────────────────────────────────
+
+  function gmRoom() {
+    const room = getRoomBySocket(socket.id);
+    return (room && room.gamemasterId === socket.id) ? room : null;
+  }
+
+  socket.on('gm:final_start', (_, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (room.phase !== 'board') return cb?.({ error: 'Finale nur vom Spielbrett aus' });
+    const fd = room.finalData;
+    if (!fd?.question) return cb?.({ error: 'Im Quiz ist keine Finalfrage hinterlegt (Editor → Finale)' });
+    const keys = finalUnitKeys(room);
+    if (!keys.length) return cb?.({ error: 'Keine Teilnehmer' });
+    clearRoomTimer(room);
+    room.timer = null;
+    room.activeQuestion = null;
+    room.buzzer = null;
+    room.buzzOrder = [];
+    room.lockedOut = new Set();
+    room.final = {
+      category: fd.category || 'Finale',
+      question: fd.question,
+      answer: fd.answer || '',
+      answerShown: false,
+      entries: Object.fromEntries(keys.map(k => [k, { wager: null, answer: '', correct: null }])),
+    };
+    room.tiebreak = null;
+    room.winnerName = null;
+    room.phase = 'final_wager';
+    broadcastRoom(room);
+    keys.forEach(k => sendUnitPrivate(room, k));
+    cb?.({ ok: true });
+  });
+
+  socket.on('gm:final_cancel', (_, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (!['final_wager', 'final_question'].includes(room.phase)) {
+      return cb?.({ error: 'Nach der ersten Auflösung nicht mehr möglich' });
+    }
+    clearRoomTimer(room);
+    room.timer = null;
+    room.final = null;
+    room.phase = 'board';
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('player:final_wager', ({ amount }, cb) => {
+    const room = getRoomBySocket(socket.id);
+    if (!room || !room.players[socket.id]) return cb?.({ error: 'Nicht im Spiel' });
+    if (room.phase !== 'final_wager') return cb?.({ error: 'Einsätze sind geschlossen' });
+    const key = finalActorKey(room, socket.id);
+    if (!key) return cb?.({ error: 'Nur der Teamkapitän darf setzen' });
+    const entry = room.final.entries[key];
+    if (!entry) return cb?.({ error: 'Du nimmst am Finale nicht teil' });
+    const max = Math.max(unitInfo(room, key)?.score || 0, 0);
+    const v = parseNumber(amount);
+    if (!Number.isInteger(v) || v < 0) return cb?.({ error: 'Bitte eine ganze Zahl ab 0 eingeben' });
+    if (v > max) return cb?.({ error: `Maximal $${max} möglich` });
+    entry.wager = v;
+    broadcastRoom(room);
+    sendUnitPrivate(room, key);
+    cb?.({ ok: true, wager: v });
+  });
+
+  socket.on('gm:final_show_question', (_, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (room.phase !== 'final_wager') return;
+    // Wer nicht gesetzt hat, spielt mit Einsatz 0
+    Object.values(room.final.entries).forEach(e => { if (e.wager === null) e.wager = 0; });
+    room.phase = 'final_question';
+    broadcastRoom(room);
+    Object.keys(room.final.entries).forEach(k => sendUnitPrivate(room, k));
+    cb?.({ ok: true });
+  });
+
+  socket.on('gm:final_timer', ({ seconds }, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (room.phase !== 'final_question') return cb?.({ error: 'Nur während der Finalfrage' });
+    const sec = Math.min(Math.max(parseInt(seconds, 10) || 30, 5), 300);
+    room.timer = { duration: sec, remaining: sec, running: false };
+    startRoomTimer(room);
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('player:final_answer', ({ text }, cb) => {
+    const room = getRoomBySocket(socket.id);
+    if (!room || !room.players[socket.id]) return cb?.({ error: 'Nicht im Spiel' });
+    if (room.phase !== 'final_question') return cb?.({ error: 'Antworten sind geschlossen' });
+    if (room.timer && room.timer.remaining <= 0) return cb?.({ error: 'Zeit abgelaufen' });
+    const key = finalActorKey(room, socket.id);
+    if (!key) return cb?.({ error: 'Nur der Teamkapitän darf antworten' });
+    const entry = room.final.entries[key];
+    if (!entry) return cb?.({ error: 'Du nimmst am Finale nicht teil' });
+    entry.answer = String(text || '').trim().substring(0, 120);
+    broadcastRoom(room);
+    sendUnitPrivate(room, key);
+    cb?.({ ok: true });
+  });
+
+  // GM deckt eine Einheit auf: richtig = +Einsatz, falsch = −Einsatz.
+  // Erneutes Urteilen korrigiert (altes Ergebnis wird zurückgerechnet).
+  socket.on('gm:final_judge', ({ key, correct }, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (!['final_question', 'final_reveal'].includes(room.phase)) return;
+    const entry = room.final.entries[key];
+    if (!entry) return cb?.({ error: 'Unbekannt' });
+    if (room.phase === 'final_question') {
+      clearRoomTimer(room);
+      room.timer = null;
+      room.phase = 'final_reveal';
+    }
+    const w = entry.wager || 0;
+    if (entry.correct !== null) addUnitScore(room, key, entry.correct ? -w : w);
+    entry.correct = !!correct;
+    addUnitScore(room, key, correct ? w : -w);
+    broadcastRoom(room);
+    const u = unitInfo(room, key);
+    io.to(room.code).emit('judge:result', {
+      correct: !!correct,
+      unit: u?.name,
+      color: u?.color || null,
+      points: correct ? w : -w,
+    });
+    cb?.({ ok: true });
+  });
+
+  socket.on('gm:final_show_answer', (_, cb) => {
+    const room = gmRoom();
+    if (!room || !room.final) return;
+    room.final.answerShown = true;
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  // Finale abschließen: Gleichstand an der Spitze -> Stechen, sonst Ende
+  socket.on('gm:final_finish', (opts, cb) => {
+    const room = gmRoom();
+    if (!room) return;
+    if (!['final_question', 'final_reveal'].includes(room.phase)) return;
+    const keys = Object.keys(room.final.entries).filter(k => unitInfo(room, k));
+    const top = Math.max(...keys.map(k => unitInfo(room, k).score));
+    const tied = keys.filter(k => unitInfo(room, k).score === top);
+    clearRoomTimer(room);
+    room.timer = null;
+    room.final.answerShown = true;
+
+    if (tied.length < 2 || opts?.skipTiebreak) {
+      room.phase = 'end';
+      broadcastRoom(room);
+      return cb?.({ ok: true });
+    }
+
+    const fd = room.finalData || {};
+    let question = fd.tiebreakQuestion;
+    let answer = parseNumber(fd.tiebreakAnswer);
+    if (opts?.question) {
+      question = String(opts.question).trim();
+      answer = parseNumber(opts.answer);
+    }
+    if (!question || isNaN(answer)) {
+      return cb?.({
+        needTiebreakQuestion: true,
+        tied: tied.map(k => unitInfo(room, k).name),
+      });
+    }
+    room.tiebreak = {
+      question, answer, keys: tied, guesses: {},
+      numbersRevealed: false, answerRevealed: false,
+    };
+    room.phase = 'tiebreak';
+    broadcastRoom(room);
+    tied.forEach(k => sendUnitPrivate(room, k));
+    cb?.({ ok: true, tiebreak: true });
+  });
+
+  socket.on('player:tiebreak_guess', ({ value }, cb) => {
+    const room = getRoomBySocket(socket.id);
+    if (!room || !room.players[socket.id]) return cb?.({ error: 'Nicht im Spiel' });
+    if (room.phase !== 'tiebreak' || room.tiebreak.numbersRevealed) {
+      return cb?.({ error: 'Schätzungen sind geschlossen' });
+    }
+    const key = finalActorKey(room, socket.id);
+    if (!key) return cb?.({ error: 'Nur der Teamkapitän darf schätzen' });
+    if (!room.tiebreak.keys.includes(key)) return cb?.({ error: 'Ihr seid nicht im Stechen' });
+    const v = parseNumber(value);
+    if (isNaN(v)) return cb?.({ error: 'Bitte eine Zahl eingeben' });
+    room.tiebreak.guesses[key] = v;
+    broadcastRoom(room);
+    sendUnitPrivate(room, key);
+    cb?.({ ok: true, guess: v });
+  });
+
+  socket.on('gm:tiebreak_reveal', ({ what }, cb) => {
+    const room = gmRoom();
+    if (!room || room.phase !== 'tiebreak') return;
+    if (what === 'numbers') room.tiebreak.numbersRevealed = true;
+    if (what === 'answer') {
+      room.tiebreak.numbersRevealed = true;
+      room.tiebreak.answerRevealed = true;
+    }
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  socket.on('gm:pick_winner', ({ key }, cb) => {
+    const room = gmRoom();
+    if (!room || room.phase !== 'tiebreak') return;
+    const u = unitInfo(room, key);
+    if (!u) return cb?.({ error: 'Unbekannt' });
+    room.winnerName = u.name;
+    room.phase = 'end';
+    broadcastRoom(room);
     cb?.({ ok: true });
   });
 

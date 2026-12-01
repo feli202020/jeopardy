@@ -333,6 +333,34 @@
   .podium-name { font-weight: 800; font-size: 1.2rem; }
   .podium-score { font-family: 'Oswald', sans-serif; font-size: 1.8rem; color: var(--gold); }
 
+  /* ── FINALE ── */
+  #finalView {
+    flex: 1; display: none; flex-direction: column; align-items: center; justify-content: center;
+    gap: 22px; padding: 28px 48px; text-align: center; overflow: hidden;
+  }
+  #finalView.active { display: flex; }
+  .fv-title { font-family: 'Oswald', sans-serif; font-size: clamp(2.4rem, 6vw, 4.5rem); color: var(--gold); letter-spacing: .14em; text-shadow: 0 0 60px rgba(245,200,66,.45); line-height: 1; }
+  .fv-cat { font-size: clamp(1rem, 2.2vw, 1.6rem); text-transform: uppercase; letter-spacing: .2em; color: var(--text-muted); font-weight: 800; }
+  .fv-answer { font-size: clamp(1.2rem, 2.6vw, 2rem); font-weight: 800; color: var(--green); background: rgba(52,211,153,.08); border: 2px solid rgba(52,211,153,.35); border-radius: var(--radius); padding: 10px 28px; animation: ddPop .5s backwards; }
+  .fv-grid { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; max-width: 1400px; }
+  .fv-card {
+    background: var(--surface); border: 2px solid var(--border); border-radius: var(--radius);
+    padding: 14px 18px; min-width: 190px; max-width: 300px; display: flex; flex-direction: column; gap: 6px;
+    transition: border-color .3s, transform .3s;
+  }
+  .fv-card.ok { border-color: var(--green); box-shadow: 0 0 30px rgba(52,211,153,.25); }
+  .fv-card.bad { border-color: var(--red); opacity: .85; }
+  .fv-card.best { border-color: var(--gold); box-shadow: 0 0 40px var(--gold-glow); transform: scale(1.06); }
+  .fv-card.fresh { animation: ddPop .5s; }
+  .fv-name { font-weight: 800; font-size: 1.1rem; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .fv-state { color: var(--text-muted); font-size: .95rem; font-weight: 600; }
+  .fv-state.done { color: var(--green); }
+  .fv-ans { font-size: 1.15rem; font-weight: 700; word-break: break-word; }
+  .fv-num { font-family: 'Oswald', sans-serif; font-size: 2.6rem; color: var(--gold); line-height: 1.1; }
+  .fv-delta { font-family: 'Oswald', sans-serif; font-size: 1.4rem; }
+  .fv-delta.ok { color: var(--green); }
+  .fv-delta.bad { color: var(--red); }
+
   /* ── URTEILS-FLASH ── */
   #judgeFlash {
     position: fixed; inset: 0; z-index: 940;
@@ -425,6 +453,14 @@
     <div class="q-media" id="dispQMedia"></div>
   </div>
 
+  <div id="finalView">
+    <div class="fv-title" id="fvTitle">FINALE</div>
+    <div class="fv-cat" id="fvCat"></div>
+    <div class="q-text" id="fvQuestion"></div>
+    <div class="fv-answer" id="fvAnswer" style="display:none"></div>
+    <div class="fv-grid" id="fvGrid"></div>
+  </div>
+
   <div id="endView">
     <div class="end-title">🏆 SPIELENDE!</div>
     <div class="podium-wrap" id="dispPodium"></div>
@@ -504,7 +540,7 @@ function esc(s) {
 }
 
 function show(viewId) {
-  ['boardView','questionView','endView'].forEach(id => {
+  ['boardView','questionView','finalView','endView'].forEach(id => {
     document.getElementById(id).classList.toggle('active', id === viewId);
   });
 }
@@ -588,8 +624,14 @@ socket.on('judge:result', ({ correct }) => {
 
 // ── DAILY DOUBLE ────────────────────────────────────────────────────────────
 let ddShownFor = null;
-function showDailyDouble() {
+function showDailyDouble(title = 'DAILY DOUBLE', sub = 'Doppelte Punkte!', star = '★') {
   const ov = document.getElementById('ddOverlay');
+  // Elemente neu setzen, damit die Animationen jedes Mal neu laufen
+  ['ddStar', 'ddTitle', 'ddSub'].forEach((id, i) => {
+    const el = document.getElementById(id);
+    el.textContent = [star, title, sub][i];
+    el.style.animation = 'none'; void el.offsetWidth; el.style.animation = '';
+  });
   ov.classList.add('show');
   // Aufsteigende Fanfare
   [392, 523, 659, 784, 1047].forEach((f, i) => Snd.tone(f, .42, 'triangle', .22, i * .13));
@@ -681,8 +723,26 @@ function render(s) {
     show('endView');
     renderEnd(s);
     document.getElementById('buzzerBanner').classList.remove('active');
+    document.getElementById('timerOverlay').classList.remove('active');
     return;
   }
+
+  if (s.phase.startsWith('final_') || s.phase === 'tiebreak') {
+    // Einmalige Ankündigung beim Start von Finale bzw. Stechen
+    if (s.phase === 'final_wager' && finalIntroFor !== 'final') {
+      finalIntroFor = 'final';
+      showDailyDouble('FINALE', 'Kategorie: ' + (s.final?.category || ''), '🏁');
+    } else if (s.phase === 'tiebreak' && finalIntroFor !== 'tiebreak') {
+      finalIntroFor = 'tiebreak';
+      showDailyDouble('STECHEN', 'Gleichstand — Schätzfrage!', '⚖️');
+    }
+    show('finalView');
+    renderFinal(s);
+    document.getElementById('buzzerBanner').classList.remove('active');
+    renderTimerRing(s, s.phase === 'final_question');
+    return;
+  }
+  finalIntroFor = null;
 
   // Daily Double genau einmal pro Frage ankuendigen
   if (s.activeQuestion && s.activeQuestion.isDailyDouble) {
@@ -708,11 +768,14 @@ function render(s) {
     banner.classList.remove('active');
   }
 
-  // Timer ring
+  renderTimerRing(s, !!s.activeQuestion);
+}
+
+function renderTimerRing(s, visible) {
   const timerOv = document.getElementById('timerOverlay');
   const timerVal = document.getElementById('timerOverlayValue');
   const timerRingFill = document.getElementById('timerRingFill');
-  if (s.timer && s.activeQuestion) {
+  if (s.timer && visible) {
     timerOv.classList.add('active');
     const rem = s.timer.remaining;
     const dur = s.timer.duration;
@@ -727,7 +790,65 @@ function render(s) {
   } else {
     timerOv.classList.remove('active');
   }
+}
 
+// ── FINALE / STECHEN ────────────────────────────────────────────────────────
+let finalIntroFor = null;
+const revealedSeen = new Set();
+
+function fmtNum(n) { return n == null ? '' : Number(n).toLocaleString('de-DE'); }
+
+function renderFinal(s) {
+  const grid = document.getElementById('fvGrid');
+  const ansEl = document.getElementById('fvAnswer');
+  const dot = c => c ? `<span style="width:12px;height:12px;border-radius:50%;background:${c};display:inline-block"></span>` : '';
+
+  if (s.phase === 'tiebreak') {
+    const t = s.tiebreak;
+    document.getElementById('fvTitle').textContent = '⚖️ STECHEN';
+    document.getElementById('fvCat').textContent = 'Wer schätzt am genauesten?';
+    document.getElementById('fvQuestion').textContent = t.question;
+    ansEl.style.display = t.answerRevealed ? '' : 'none';
+    ansEl.textContent = 'Richtige Zahl: ' + fmtNum(t.answer);
+    const best = new Set(t.closest || []);
+    grid.innerHTML = t.units.map(u => `
+      <div class="fv-card ${best.has(u.key) ? 'best' : ''}" style="min-width:240px">
+        <div class="fv-name">${dot(u.color)}${esc(u.name)}</div>
+        ${t.numbersRevealed
+          ? `<div class="fv-num">${u.guess != null ? fmtNum(u.guess) : '—'}</div>
+             ${u.diff != null ? `<div class="fv-state">daneben: ${fmtNum(u.diff)}</div>` : ''}`
+          : `<div class="fv-state ${u.hasGuessed ? 'done' : ''}">${u.hasGuessed ? '✓ Schätzung abgegeben' : 'schätzt …'}</div>`}
+      </div>`).join('');
+    return;
+  }
+
+  const f = s.final;
+  document.getElementById('fvTitle').textContent = '🏁 FINALE';
+  document.getElementById('fvCat').textContent = f.category;
+  document.getElementById('fvQuestion').textContent = s.phase === 'final_wager' ? '' : (f.question || '');
+  ansEl.style.display = f.answer ? '' : 'none';
+  ansEl.textContent = 'Lösung: ' + (f.answer || '');
+
+  grid.innerHTML = f.entries.map(e => {
+    let body;
+    let cls = '';
+    if (s.phase === 'final_wager') {
+      body = `<div class="fv-state ${e.hasWagered ? 'done' : ''}">${e.hasWagered ? '✓ Einsatz gesetzt' : 'setzt …'}</div>`;
+    } else if (e.correct === null) {
+      body = `<div class="fv-state ${e.hasAnswered ? 'done' : ''}">${e.hasAnswered ? '✓ Antwort abgegeben' : (s.phase === 'final_reveal' ? '?' : 'schreibt …')}</div>`;
+    } else {
+      cls = e.correct ? 'ok' : 'bad';
+      if (!revealedSeen.has(e.key + e.correct)) { revealedSeen.add(e.key + e.correct); cls += ' fresh'; }
+      body = `
+        <div class="fv-ans">${e.answer ? esc(e.answer) : '<span style="color:var(--text-muted);font-style:italic">keine Antwort</span>'}</div>
+        <div class="fv-delta ${e.correct ? 'ok' : 'bad'}">${e.correct ? '+' : '−'}$${e.wager}</div>`;
+    }
+    return `
+      <div class="fv-card ${cls}">
+        <div class="fv-name">${dot(e.color)}${esc(e.name)}</div>
+        ${body}
+      </div>`;
+  }).join('');
 }
 
 function renderScores(s) {
@@ -801,7 +922,8 @@ function renderQuestion(s) {
 }
 
 function renderEnd(s) {
-  const sorted = [...(s.scoreboard || s.players)].sort((a, b) => b.score - a.score);
+  const sorted = [...(s.scoreboard || s.players)].sort((a, b) =>
+    (b.name === s.winner) - (a.name === s.winner) || b.score - a.score);
   launchConfetti();
   const medals = ['🥇','🥈','🥉'];
   const cls = ['p1','p2','p3'];
@@ -810,6 +932,7 @@ function renderEnd(s) {
       <div class="podium-emoji">${medals[i]||'🎖️'}</div>
       <div class="podium-name">${esc(p.name)}</div>
       <div class="podium-score">$${p.score}</div>
+      ${p.name === s.winner ? '<div style="color:var(--gold);font-weight:700">⚖️ Stechen gewonnen</div>' : ''}
     </div>`).join('');
 }
 </script>

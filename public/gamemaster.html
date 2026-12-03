@@ -922,30 +922,62 @@ function finalShowQuestion() {
 function finalTimer(sec) { socket.emit('gm:final_timer', { seconds: sec }, (res) => { if (res?.error) toast(res.error, 'err'); }); }
 
 function finalJudge(key, correct) {
-  if (state.phase === 'final_question') {
-    const missing = (state.final?.entries || []).filter(e => !e.hasAnswered);
-    if (missing.length && !confirm(`Noch keine Antwort von: ${missing.map(e => e.name).join(', ')}\nMit dem ersten Aufdecken werden alle Antworten gesperrt. Weiter?`)) return;
+  const f = state.final;
+  if (!f.locked) {
+    const missing = (f.entries || []).filter(e => !e.hasAnswered);
+    if (missing.length && !confirm(`Noch keine Antwort von: ${missing.map(e => e.name).join(', ')}\nMit der ersten Bewertung werden alle Antworten gesperrt. Weiter?`)) return;
   }
+  // Nochmal auf dieselbe Bewertung klicken = zurücksetzen (nur vor der Auflösung)
+  const cur = f.entries.find(e => e.key === key);
+  if (!f.revealed && cur && cur.correct === correct) correct = null;
   socket.emit('gm:final_judge', { key, correct });
 }
 
-function finalShowAnswer() { socket.emit('gm:final_show_answer'); }
+function finalLock() {
+  if (!confirm('Alle Antworten jetzt sperren?')) return;
+  socket.emit('gm:final_lock');
+}
+
+function finalReveal() {
+  const f = state.final;
+  const unjudged = f.entries.filter(e => e.correct === null);
+  if (unjudged.length && !confirm(`Noch nicht bewertet: ${unjudged.map(e => e.name).join(', ')}\n(Diese bekommen ±0.) Trotzdem auflösen?`)) return;
+  socket.emit('gm:final_reveal', {}, (res) => { if (res?.error) toast(res.error, 'err'); });
+}
+
+// Spitzen-Gleichstand nach Auflösung (Stände sind dann schon verrechnet)
+function finalTied() {
+  const es = state.final?.entries || [];
+  if (es.length < 2) return [];
+  const top = Math.max(...es.map(e => e.score));
+  const tied = es.filter(e => e.score === top);
+  return tied.length >= 2 ? tied : [];
+}
 
 function finalFinish(extra) {
-  const unjudged = (state.final?.entries || []).filter(e => e.correct === null);
-  if (!extra && unjudged.length && !confirm(`Noch nicht aufgedeckt: ${unjudged.map(e => e.name).join(', ')}\n(Punkte bleiben unverändert.) Trotzdem abschließen?`)) return;
   socket.emit('gm:final_finish', extra || {}, (res) => {
     if (res?.error) return toast(res.error, 'err');
-    if (res?.needTiebreakQuestion) {
-      const q = prompt(`Gleichstand zwischen ${res.tied.join(' & ')}!\nIm Quiz ist keine Schätzfrage hinterlegt. Schätzfrage eingeben (Abbrechen = ohne Stechen beenden):`);
-      if (!q) {
-        if (confirm('Ohne Stechen beenden (geteilter Sieg)?')) finalFinish({ skipTiebreak: true });
-        return;
-      }
-      const a = prompt('Richtige Zahl:');
-      if (a === null) return;
-      finalFinish({ question: q, answer: a });
-    }
+    if (res?.needTiebreakQuestion) toast('Gleichstand — bitte Schätzfrage und Zahl eintragen', 'err', 4000);
+  });
+}
+
+function startTiebreak() {
+  const q = document.getElementById('tbQuestion').value.trim();
+  const a = document.getElementById('tbAnswer').value.trim();
+  if (!q || !a) return toast('Schätzfrage und richtige Zahl eintragen', 'err');
+  finalFinish({ question: q, answer: a });
+}
+
+function finishWithoutTiebreak() {
+  if (!confirm('Ohne Stechen beenden (geteilter Sieg)?')) return;
+  finalFinish({ skipTiebreak: true });
+}
+
+function finalSetMax(key, inp) {
+  const v = inp.value.trim().replace(/[.\s]/g, '');
+  socket.emit('gm:final_set_max', { key, max: v === '' ? null : v }, (res) => {
+    if (res?.error) return toast(res.error, 'err');
+    toast('Maximaleinsatz: $' + res.max, 'ok');
   });
 }
 
@@ -958,8 +990,22 @@ function pickWinner(key, name) {
 
 function fmtNum(n) { return n == null ? '' : Number(n).toLocaleString('de-DE'); }
 
+let finalRenderSkipped = false;
+// Solange im Finale-Panel getippt wird, nicht neu zeichnen (sonst gehen
+// Eingaben verloren) — beim Verlassen des Feldes wird nachgeholt.
+document.addEventListener('focusout', (ev) => {
+  if (!ev.target.closest?.('#finalPanel')) return;
+  if (!finalRenderSkipped) return;
+  setTimeout(() => {
+    if (state && (state.phase.startsWith('final_') || state.phase === 'tiebreak')
+        && !document.activeElement?.closest?.('#finalPanel input')) renderFinal(state);
+  }, 0);
+});
+
 function renderFinal(s) {
   const el = document.getElementById('finalPanel');
+  if (document.activeElement?.tagName === 'INPUT' && el.contains(document.activeElement)) { finalRenderSkipped = true; return; }
+  finalRenderSkipped = false;
   const f = s.final;
   const steps = [
     ['final_wager', '1 · Einsätze'],
@@ -1021,7 +1067,15 @@ function renderFinal(s) {
         ${f.entries.map(e => `
           <div class="fin-row ${e.hasWagered ? 'ok' : ''}">
             <div class="fin-name">${dot(e.color)}${esc(e.name)}${capLine(e)}</div>
-            <div class="fin-mid fin-sub">Stand $${e.score}</div>
+            <div class="fin-mid fin-sub">Stand $${e.score}${e.score <= 0 || e.customMax ? `
+              <div style="margin-top:4px;display:flex;align-items:center;gap:6px">
+                <span>max. $</span>
+                <input type="text" inputmode="numeric" value="${e.customMax ? e.maxWager : ''}" placeholder="${e.maxWager}"
+                  data-k="${esc(e.key)}" onchange="finalSetMax(this.dataset.k, this)"
+                  onkeydown="if(event.key==='Enter')this.blur()"
+                  style="width:80px;padding:4px 8px;background:var(--surface);border:1.5px solid ${e.score <= 0 && !e.customMax ? 'var(--gold)' : 'var(--border)'};border-radius:6px;color:var(--text);font-weight:700">
+                ${e.score <= 0 && !e.customMax ? '<span style="color:var(--gold)">← Limit festlegen</span>' : ''}
+              </div>` : ` · max. $${e.maxWager}`}</div>
             <div class="fin-num">${e.hasWagered ? '$' + e.wager : '<span class="fin-ans empty">…</span>'}</div>
           </div>`).join('')}
       </div>
@@ -1032,46 +1086,75 @@ function renderFinal(s) {
     return;
   }
 
-  // final_question / final_reveal — Antworten live, aufdecken per Klick.
-  // Aufdeck-Reihenfolge: niedrigster Stand zuerst (mehr Spannung)
-  const entries = [...f.entries].sort((a, b) => (a.score - (a.correct === null ? 0 : (a.correct ? a.wager : -a.wager)))
-                                              - (b.score - (b.correct === null ? 0 : (b.correct ? b.wager : -b.wager))));
+  // final_question / final_reveal — Antworten live; Bewerten bleibt geheim,
+  // bis "Auflösen" alles gemeinsam zeigt und die Punkte verrechnet.
+  const revealed = f.revealed;
   const answered = f.entries.filter(e => e.hasAnswered).length;
+  const judgedN = f.entries.filter(e => e.correct !== null).length;
   const timer = s.timer
     ? `<div class="timer-display ${s.timer.remaining <= 5 && s.timer.remaining > 0 ? 'urgent' : ''}" style="margin:0">
          <div class="timer-clock ${s.timer.remaining <= 5 && s.timer.remaining > 0 ? 'urgent' : ''}">${s.timer.remaining}s</div>
          <div style="font-size:.8rem;color:var(--text-muted)">${s.timer.remaining > 0 ? 'Antwortzeit läuft' : 'Zeit abgelaufen — Antworten gesperrt'}</div></div>`
     : '';
+  const deltaTxt = e => e.correct === null ? '' : e.correct ? ` · ✓ +${e.wager}` : ` · ✗ −${e.wager}`;
+  const rows = f.entries.map(e => `
+    <div class="fin-row ${e.correct === true ? 'ok' : e.correct === false ? 'bad' : ''}">
+      <div class="fin-name">${dot(e.color)}${esc(e.name)}${capLine(e)}<div class="fin-sub">Stand $${e.score}</div></div>
+      <div class="fin-mid">
+        <div class="${e.answer ? 'fin-ans' : 'fin-ans empty'}">${e.answer ? esc(e.answer) : 'keine Antwort'}</div>
+        <div class="fin-sub">Einsatz $${e.wager}${deltaTxt(e)}${!revealed && e.correct !== null ? ' · 🔒 eingeloggt (geheim)' : ''}</div>
+      </div>
+      <button class="btn ${e.correct === true ? 'btn-success' : 'btn-ghost'} fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, true)" ${revealed && e.correct === true ? 'disabled' : ''}>✓</button>
+      <button class="btn ${e.correct === false ? 'btn-danger' : 'btn-ghost'} fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, false)" ${revealed && e.correct === false ? 'disabled' : ''}>✗</button>
+    </div>`).join('');
+
+  let actions;
+  if (!revealed) {
+    actions = `
+      <div class="fin-sub" style="margin-bottom:8px">✓/✗ wird nur hier gespeichert — Display zeigt nur „eingeloggt“. Nochmal klicken = zurücksetzen. Punkte werden erst beim Auflösen verrechnet.</div>
+      <div class="fin-actions">
+        ${!f.locked ? '<button class="btn btn-ghost" onclick="finalLock()">🔒 Antworten sperren</button>' : ''}
+        <button class="btn btn-primary btn-lg" onclick="finalReveal()">🎉 Auflösen (${judgedN}/${f.entries.length} bewertet)</button>
+        <button class="btn btn-ghost" onclick="finalCancel()">Abbrechen</button>
+      </div>`;
+  } else {
+    const tied = finalTied();
+    const tb = s.tiebreakDefault || {};
+    const inp = 'width:100%;padding:8px 10px;background:var(--surface);border:1.5px solid var(--border);border-radius:6px;color:var(--text)';
+    actions = `
+      <div class="fin-sub" style="margin-bottom:8px">Aufgelöst — Punkte sind verrechnet. ✓/✗ korrigiert den Stand direkt.</div>
+      ${tied.length ? `
+        <div class="fin-qbox" style="border-color:var(--gold)">
+          <div class="fin-qlabel" style="color:var(--gold)">⚖️ Gleichstand an der Spitze: ${tied.map(e => esc(e.name)).join(' & ')} ($${tied[0].score})</div>
+          <input id="tbQuestion" type="text" placeholder="Schätzfrage" value="${esc(tb.question || '')}" style="${inp};margin:6px 0">
+          <input id="tbAnswer" type="text" inputmode="decimal" placeholder="Richtige Zahl" value="${esc(String(tb.answer ?? ''))}" style="${inp};margin-bottom:8px">
+          <div class="fin-actions">
+            <button class="btn btn-primary btn-lg" onclick="startTiebreak()">⚖️ Stechen starten</button>
+            <button class="btn btn-ghost" onclick="finishWithoutTiebreak()">Ohne Stechen beenden</button>
+          </div>
+        </div>`
+      : `<div class="fin-actions"><button class="btn btn-primary btn-lg" onclick="finalFinish()">Finale abschließen →</button></div>`}`;
+  }
+
+  // Eingaben im Stechen-Block beim Re-Render (z.B. Timer/Updates) nicht verlieren
+  const keepQ = document.getElementById('tbQuestion')?.value;
+  const keepA = document.getElementById('tbAnswer')?.value;
   el.innerHTML = `
     <div class="fin-title">🏁 FINALE</div>
     <div class="fin-cat">Kategorie: ${esc(f.category)}</div>
     ${stepHtml}
     ${qBox}
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      ${s.phase === 'final_question' && !s.timer ? `
+      ${s.phase === 'final_question' && !s.timer && !f.locked ? `
         <button class="btn btn-ghost fin-mini" onclick="finalTimer(30)">⏱ 30s Timer</button>
         <button class="btn btn-ghost fin-mini" onclick="finalTimer(60)">⏱ 60s Timer</button>` : ''}
       ${timer}
-      <span class="fin-sub">${answered}/${f.entries.length} Antworten</span>
+      <span class="fin-sub">${answered}/${f.entries.length} Antworten${f.locked ? ' · 🔒 gesperrt' : ''}</span>
     </div>
-    <div class="fin-rows">
-      ${entries.map(e => `
-        <div class="fin-row ${e.correct === true ? 'ok' : e.correct === false ? 'bad' : ''}">
-          <div class="fin-name">${dot(e.color)}${esc(e.name)}${capLine(e)}<div class="fin-sub">Stand $${e.score}</div></div>
-          <div class="fin-mid">
-            <div class="${e.answer ? 'fin-ans' : 'fin-ans empty'}">${e.answer ? esc(e.answer) : 'keine Antwort'}</div>
-            <div class="fin-sub">Einsatz $${e.wager}${e.correct === null ? '' : e.correct ? ' · ✓ +' + e.wager : ' · ✗ −' + e.wager}</div>
-          </div>
-          <button class="btn btn-success fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, true)" ${e.correct === true ? 'disabled' : ''}>✓</button>
-          <button class="btn btn-danger fin-mini" data-k="${esc(e.key)}" onclick="finalJudge(this.dataset.k, false)" ${e.correct === false ? 'disabled' : ''}>✗</button>
-        </div>`).join('')}
-    </div>
-    <div class="fin-sub" style="margin-bottom:8px">Klick auf ✓/✗ deckt die Einheit auf dem Display auf. Tipp: von unten nach oben aufdecken.</div>
-    <div class="fin-actions">
-      <button class="btn btn-ghost" onclick="finalShowAnswer()" ${f.answerShown ? 'disabled' : ''}>${f.answerShown ? '✓ Lösung angezeigt' : '💡 Lösung auf Display zeigen'}</button>
-      <button class="btn btn-primary btn-lg" onclick="finalFinish()">Finale abschließen →</button>
-      ${s.phase === 'final_question' ? '<button class="btn btn-ghost" onclick="finalCancel()">Abbrechen</button>' : ''}
-    </div>`;
+    <div class="fin-rows">${rows}</div>
+    ${actions}`;
+  if (keepQ != null && document.getElementById('tbQuestion')) document.getElementById('tbQuestion').value = keepQ;
+  if (keepA != null && document.getElementById('tbAnswer')) document.getElementById('tbAnswer').value = keepA;
 }
 
 // ── MODUS / TEAMS / LOCKOUT ──────────────────────────────────────────────────

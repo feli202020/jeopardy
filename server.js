@@ -290,7 +290,7 @@ async function createRoom(quizId, gamemasterSocketId) {
     timerInterval: null, // server-side interval handle
     // Finale (Final Jeopardy) + Stechen bei Gleichstand
     finalData: quiz.final_round || null, // { category, question, answer, tiebreakQuestion, tiebreakAnswer }
-    final: null,         // { category, question, answer, answerShown, entries: { key: { wager, answer, correct } } }
+    final: null,         // { category, question, answer, answerShown, locked, revealed, entries: { key: { wager, maxWager, answer, correct } } }
     tiebreak: null,      // { question, answer, keys, guesses, numbersRevealed, answerRevealed }
     winnerName: null,
   };
@@ -478,6 +478,20 @@ function sendUnitPrivate(room, key) {
   }
 }
 
+// Maximaler Einsatz: Stand (mind. 0) — oder vom GM festgelegt (z.B. für
+// Teams im Minus, damit sie trotzdem setzen und wieder ins Plus kommen).
+function wagerLimit(room, key) {
+  const e = room.final?.entries[key];
+  if (e && e.maxWager != null) return e.maxWager;
+  return Math.max(unitInfo(room, key)?.score || 0, 0);
+}
+
+// Punkte des Finales: erst bei der gemeinsamen Auflösung verrechnet.
+function finalDelta(e) {
+  if (e.correct === null) return 0;
+  return e.correct ? (e.wager || 0) : -(e.wager || 0);
+}
+
 function finalPublic(room, full) {
   const f = room.final;
   if (!f) return null;
@@ -486,17 +500,23 @@ function finalPublic(room, full) {
     question: (full || room.phase !== 'final_wager') ? f.question : null,
     answer: (full || f.answerShown) ? f.answer : null,
     answerShown: !!f.answerShown,
+    locked: !!f.locked,
+    revealed: !!f.revealed,
     entries: Object.entries(f.entries).map(([key, e]) => {
       const u = unitInfo(room, key);
       if (!u) return null;
-      const show = full || e.correct !== null;
+      // Bewertungen bleiben bis zur Auflösung geheim (nur GM sieht sie)
+      const show = full || f.revealed;
       return {
         key, name: u.name, color: u.color, score: u.score, captain: u.captain, isTeam: u.isTeam,
         hasWagered: e.wager !== null,
         hasAnswered: !!e.answer,
+        judged: e.correct !== null,
+        maxWager: wagerLimit(room, key),
+        customMax: e.maxWager != null,
         wager: show ? e.wager : null,
         answer: show ? e.answer : null,
-        correct: e.correct,
+        correct: show ? e.correct : null,
       };
     }).filter(Boolean),
   };
@@ -626,6 +646,10 @@ function gamemasterState(room) {
   pub.final = finalPublic(room, true);
   pub.tiebreak = tiebreakPublic(room, true);
   pub.hasTiebreak = !!room.finalData?.tiebreakQuestion;
+  pub.tiebreakDefault = {
+    question: room.finalData?.tiebreakQuestion || '',
+    answer: room.finalData?.tiebreakAnswer ?? '',
+  };
   return pub;
 }
 
@@ -1105,7 +1129,9 @@ io.on('connection', (socket) => {
       question: fd.question,
       answer: fd.answer || '',
       answerShown: false,
-      entries: Object.fromEntries(keys.map(k => [k, { wager: null, answer: '', correct: null }])),
+      locked: false,
+      revealed: false,
+      entries: Object.fromEntries(keys.map(k => [k, { wager: null, maxWager: null, answer: '', correct: null }])),
     };
     room.tiebreak = null;
     room.winnerName = null;
@@ -1137,7 +1163,7 @@ io.on('connection', (socket) => {
     if (!key) return cb?.({ error: 'Nur der Teamkapitän darf setzen' });
     const entry = room.final.entries[key];
     if (!entry) return cb?.({ error: 'Du nimmst am Finale nicht teil' });
-    const max = Math.max(unitInfo(room, key)?.score || 0, 0);
+    const max = wagerLimit(room, key);
     const v = parseNumber(amount);
     if (!Number.isInteger(v) || v < 0) return cb?.({ error: 'Bitte eine ganze Zahl ab 0 eingeben' });
     if (v > max) return cb?.({ error: `Maximal $${max} möglich` });
@@ -1145,6 +1171,26 @@ io.on('connection', (socket) => {
     broadcastRoom(room);
     sendUnitPrivate(room, key);
     cb?.({ ok: true, wager: v });
+  });
+
+  // GM legt den Maximaleinsatz einer Einheit fest (null = wieder Punktestand)
+  socket.on('gm:final_set_max', ({ key, max }, cb) => {
+    const room = gmRoom();
+    if (!room || room.phase !== 'final_wager') return cb?.({ error: 'Nur während der Einsätze' });
+    const entry = room.final.entries[key];
+    if (!entry) return cb?.({ error: 'Unbekannt' });
+    if (max === null || max === '') {
+      entry.maxWager = null;
+    } else {
+      const v = parseNumber(max);
+      if (!Number.isInteger(v) || v < 0) return cb?.({ error: 'Bitte eine ganze Zahl ab 0' });
+      entry.maxWager = v;
+    }
+    const lim = wagerLimit(room, key);
+    if (entry.wager !== null && entry.wager > lim) entry.wager = lim;
+    broadcastRoom(room);
+    sendUnitPrivate(room, key);
+    cb?.({ ok: true, max: lim });
   });
 
   socket.on('gm:final_show_question', (_, cb) => {
@@ -1173,7 +1219,7 @@ io.on('connection', (socket) => {
   socket.on('player:final_answer', ({ text }, cb) => {
     const room = getRoomBySocket(socket.id);
     if (!room || !room.players[socket.id]) return cb?.({ error: 'Nicht im Spiel' });
-    if (room.phase !== 'final_question') return cb?.({ error: 'Antworten sind geschlossen' });
+    if (room.phase !== 'final_question' || room.final.locked) return cb?.({ error: 'Antworten sind geschlossen' });
     if (room.timer && room.timer.remaining <= 0) return cb?.({ error: 'Zeit abgelaufen' });
     const key = finalActorKey(room, socket.id);
     if (!key) return cb?.({ error: 'Nur der Teamkapitän darf antworten' });
@@ -1185,38 +1231,71 @@ io.on('connection', (socket) => {
     cb?.({ ok: true });
   });
 
-  // GM deckt eine Einheit auf: richtig = +Einsatz, falsch = −Einsatz.
-  // Erneutes Urteilen korrigiert (altes Ergebnis wird zurückgerechnet).
+  // GM bewertet eine Einheit. Vor der Auflösung bleibt das geheim (Display
+  // zeigt nur "eingeloggt"), Punkte werden erst bei gm:final_reveal verrechnet.
+  // Nach der Auflösung korrigiert ein erneutes Urteil den Stand direkt.
   socket.on('gm:final_judge', ({ key, correct }, cb) => {
     const room = gmRoom();
     if (!room) return;
     if (!['final_question', 'final_reveal'].includes(room.phase)) return;
-    const entry = room.final.entries[key];
+    const f = room.final;
+    const entry = f.entries[key];
     if (!entry) return cb?.({ error: 'Unbekannt' });
-    if (room.phase === 'final_question') {
+    if (!f.locked) {
+      // Erste Bewertung sperrt alle Antworten
+      f.locked = true;
       clearRoomTimer(room);
       room.timer = null;
-      room.phase = 'final_reveal';
     }
-    const w = entry.wager || 0;
-    if (entry.correct !== null) addUnitScore(room, key, entry.correct ? -w : w);
-    entry.correct = !!correct;
-    addUnitScore(room, key, correct ? w : -w);
+    const newCorrect = correct === null ? null : !!correct;
+    if (f.revealed) {
+      addUnitScore(room, key, -finalDelta(entry));
+      entry.correct = newCorrect;
+      addUnitScore(room, key, finalDelta(entry));
+    } else {
+      entry.correct = newCorrect;
+    }
     broadcastRoom(room);
-    const u = unitInfo(room, key);
-    io.to(room.code).emit('judge:result', {
-      correct: !!correct,
-      unit: u?.name,
-      color: u?.color || null,
-      points: correct ? w : -w,
-    });
+    if (f.revealed && newCorrect !== null) {
+      const u = unitInfo(room, key);
+      io.to(room.code).emit('judge:result', {
+        correct: newCorrect,
+        unit: u?.name,
+        color: u?.color || null,
+        points: finalDelta(entry),
+      });
+    }
     cb?.({ ok: true });
   });
 
-  socket.on('gm:final_show_answer', (_, cb) => {
+  // Antworten sperren, ohne schon zu bewerten
+  socket.on('gm:final_lock', (_, cb) => {
     const room = gmRoom();
-    if (!room || !room.final) return;
-    room.final.answerShown = true;
+    if (!room || room.phase !== 'final_question') return;
+    room.final.locked = true;
+    clearRoomTimer(room);
+    room.timer = null;
+    broadcastRoom(room);
+    cb?.({ ok: true });
+  });
+
+  // Gemeinsame Auflösung: Lösung, Antworten, Einsätze zeigen + Punkte verrechnen
+  function finalReveal(room) {
+    const f = room.final;
+    if (f.revealed) return;
+    clearRoomTimer(room);
+    room.timer = null;
+    f.locked = true;
+    f.revealed = true;
+    f.answerShown = true;
+    for (const [key, e] of Object.entries(f.entries)) addUnitScore(room, key, finalDelta(e));
+    room.phase = 'final_reveal';
+  }
+
+  socket.on('gm:final_reveal', (_, cb) => {
+    const room = gmRoom();
+    if (!room || !['final_question', 'final_reveal'].includes(room.phase)) return;
+    finalReveal(room);
     broadcastRoom(room);
     cb?.({ ok: true });
   });
@@ -1226,12 +1305,10 @@ io.on('connection', (socket) => {
     const room = gmRoom();
     if (!room) return;
     if (!['final_question', 'final_reveal'].includes(room.phase)) return;
+    finalReveal(room);
     const keys = Object.keys(room.final.entries).filter(k => unitInfo(room, k));
     const top = Math.max(...keys.map(k => unitInfo(room, k).score));
     const tied = keys.filter(k => unitInfo(room, k).score === top);
-    clearRoomTimer(room);
-    room.timer = null;
-    room.final.answerShown = true;
 
     if (tied.length < 2 || opts?.skipTiebreak) {
       room.phase = 'end';
@@ -1247,6 +1324,7 @@ io.on('connection', (socket) => {
       answer = parseNumber(opts.answer);
     }
     if (!question || isNaN(answer)) {
+      broadcastRoom(room);
       return cb?.({
         needTiebreakQuestion: true,
         tied: tied.map(k => unitInfo(room, k).name),

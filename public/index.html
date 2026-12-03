@@ -1083,7 +1083,7 @@ function renderFinal(s) {
   }
 
   if (s.phase === 'final_wager') {
-    const max = Math.max(entry.score, 0);
+    const max = entry.maxWager ?? Math.max(entry.score, 0);
     document.getElementById('pfMax').textContent = max;
     if (actor) {
       show('pfWager', true);
@@ -1093,7 +1093,7 @@ function renderFinal(s) {
       } else {
         status.innerHTML = max > 0
           ? 'Wie viel setzt ihr? <span class="muted">Die Frage kommt danach.</span>'
-          : 'Keine Punkte zum Setzen — euer Einsatz ist $0.';
+          : 'Keine Punkte zum Setzen — der Spielleiter legt gleich fest, wie viel ihr setzen dürft.';
       }
     } else {
       status.innerHTML = `👑 ${esc(capName)} setzt euren Einsatz` +
@@ -1105,7 +1105,7 @@ function renderFinal(s) {
   const wagerTxt = `<span class="muted">Einsatz: $${finalMine.wager ?? entry.wager ?? 0}</span>`;
 
   if (s.phase === 'final_question') {
-    const expired = s.timer && s.timer.remaining <= 0;
+    const expired = (s.timer && s.timer.remaining <= 0) || f.locked;
     if (actor && !expired) {
       show('pfAnswer', true);
       status.innerHTML = finalMine.answer
@@ -1113,7 +1113,7 @@ function renderFinal(s) {
         : wagerTxt;
       if (finalMine.answer) status.className = 'pf-status ok';
     } else {
-      status.innerHTML = (actor ? '' : `👑 ${esc(capName)} tippt eure Antwort<br>`) +
+      status.innerHTML = (f.locked ? '🔒 Antworten gesperrt — Auflösung folgt<br>' : actor ? '' : `👑 ${esc(capName)} tippt eure Antwort<br>`) +
         (finalMine.answer ? `Antwort: „${esc(finalMine.answer)}“<br>` : (expired ? 'Keine Antwort abgegeben<br>' : '')) +
         wagerTxt;
     }
@@ -1121,8 +1121,8 @@ function renderFinal(s) {
   }
 
   // final_reveal
-  if (entry.correct === null) {
-    status.innerHTML = `Auflösung läuft… 🥁<br>` +
+  if (!f.revealed || entry.correct === null) {
+    status.innerHTML = (f.revealed ? 'Nicht gewertet — ±$0<br>' : `Auflösung läuft… 🥁<br>`) +
       (finalMine.answer ? `<span class="muted">Eure Antwort: „${esc(finalMine.answer)}“</span><br>` : '') + wagerTxt;
   } else {
     status.innerHTML = entry.correct

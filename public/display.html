@@ -834,8 +834,16 @@ function renderFinal(s) {
     let cls = '';
     if (s.phase === 'final_wager') {
       body = `<div class="fv-state ${e.hasWagered ? 'done' : ''}">${e.hasWagered ? '✓ Einsatz gesetzt' : 'setzt …'}</div>`;
+    } else if (!f.revealed) {
+      // Bewertung bleibt bis zur gemeinsamen Auflösung geheim
+      const txt = e.judged ? '🔒 eingeloggt'
+        : f.locked ? (e.hasAnswered ? '✓ Antwort abgegeben' : '— keine Antwort')
+        : (e.hasAnswered ? '✓ Antwort abgegeben' : 'schreibt …');
+      body = `<div class="fv-state ${e.hasAnswered || e.judged ? 'done' : ''}">${txt}</div>`;
     } else if (e.correct === null) {
-      body = `<div class="fv-state ${e.hasAnswered ? 'done' : ''}">${e.hasAnswered ? '✓ Antwort abgegeben' : (s.phase === 'final_reveal' ? '?' : 'schreibt …')}</div>`;
+      body = `
+        <div class="fv-ans">${e.answer ? esc(e.answer) : '<span style="color:var(--text-muted);font-style:italic">keine Antwort</span>'}</div>
+        <div class="fv-state">±$0</div>`;
     } else {
       cls = e.correct ? 'ok' : 'bad';
       if (!revealedSeen.has(e.key + e.correct)) { revealedSeen.add(e.key + e.correct); cls += ' fresh'; }

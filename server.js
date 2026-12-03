@@ -556,11 +556,40 @@ function tiebreakPublic(room, full) {
   };
 }
 
+// Liest Zahlen tolerant: "330 m", "ca. 1.200", "1.200.000", "3,5", "-12"
 function parseNumber(v) {
   if (typeof v === 'number') return isFinite(v) ? v : NaN;
-  const s = String(v ?? '').trim().replace(/\s/g, '').replace(',', '.');
-  if (!s) return NaN;
-  return Number(s);
+  const m = String(v ?? '').replace(/[\s'’]/g, '').match(/-?\d[\d.,]*/);
+  if (!m) return NaN;
+  let t = m[0].replace(/[.,]+$/, '');
+  const neg = t.startsWith('-');
+  if (neg) t = t.slice(1);
+  const lastDot = t.lastIndexOf('.'), lastComma = t.lastIndexOf(',');
+  if (lastDot >= 0 && lastComma >= 0) {
+    // Beides vorhanden: das letzte Zeichen ist das Dezimaltrennzeichen
+    const dec = lastDot > lastComma ? '.' : ',';
+    const thou = dec === '.' ? ',' : '.';
+    t = t.split(thou).join('').replace(dec, '.');
+  } else {
+    const sep = lastDot >= 0 ? '.' : lastComma >= 0 ? ',' : null;
+    if (sep) {
+      const parts = t.split(sep);
+      // Mehrfach oder genau 3 Stellen dahinter = Tausendertrennzeichen
+      const thousands = parts.length > 2 || (parts[1].length === 3 && parts[0] !== '0');
+      t = thousands ? parts.join('') : parts.join('.');
+    }
+  }
+  const n = Number(t);
+  return neg ? -n : n;
+}
+
+// Finale-Daten frisch aus der DB holen — falls das Quiz nach dem Erstellen
+// des Raums noch bearbeitet wurde (z.B. Schätzfrage nachgetragen).
+async function refreshFinalData(room) {
+  try {
+    const { data } = await supabase.from('quizzes').select('final_round').eq('id', room.quizId).single();
+    if (data?.final_round) room.finalData = data.final_round;
+  } catch (_) { /* alte Daten behalten */ }
 }
 
 function roomPublicState(room) {
@@ -1110,10 +1139,13 @@ io.on('connection', (socket) => {
     return (room && room.gamemasterId === socket.id) ? room : null;
   }
 
-  socket.on('gm:final_start', (_, cb) => {
-    const room = gmRoom();
+  socket.on('gm:final_start', async (_, cb) => {
+    let room = gmRoom();
     if (!room) return;
     if (room.phase !== 'board') return cb?.({ error: 'Finale nur vom Spielbrett aus' });
+    await refreshFinalData(room);
+    room = gmRoom();
+    if (!room || room.phase !== 'board') return;
     const fd = room.finalData;
     if (!fd?.question) return cb?.({ error: 'Im Quiz ist keine Finalfrage hinterlegt (Editor → Finale)' });
     const keys = finalUnitKeys(room);
@@ -1292,8 +1324,11 @@ io.on('connection', (socket) => {
     room.phase = 'final_reveal';
   }
 
-  socket.on('gm:final_reveal', (_, cb) => {
-    const room = gmRoom();
+  socket.on('gm:final_reveal', async (_, cb) => {
+    let room = gmRoom();
+    if (!room || !['final_question', 'final_reveal'].includes(room.phase)) return;
+    await refreshFinalData(room); // Schätzfrage fürs Stechen-Formular aktuell halten
+    room = gmRoom();
     if (!room || !['final_question', 'final_reveal'].includes(room.phase)) return;
     finalReveal(room);
     broadcastRoom(room);
@@ -1301,10 +1336,13 @@ io.on('connection', (socket) => {
   });
 
   // Finale abschließen: Gleichstand an der Spitze -> Stechen, sonst Ende
-  socket.on('gm:final_finish', (opts, cb) => {
-    const room = gmRoom();
+  socket.on('gm:final_finish', async (opts, cb) => {
+    let room = gmRoom();
     if (!room) return;
     if (!['final_question', 'final_reveal'].includes(room.phase)) return;
+    await refreshFinalData(room);
+    room = gmRoom();
+    if (!room || !['final_question', 'final_reveal'].includes(room.phase)) return;
     finalReveal(room);
     const keys = Object.keys(room.final.entries).filter(k => unitInfo(room, k));
     const top = Math.max(...keys.map(k => unitInfo(room, k).score));
